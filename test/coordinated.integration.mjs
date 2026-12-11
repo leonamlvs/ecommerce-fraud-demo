@@ -450,6 +450,14 @@ test(
       "APPROVE",
     );
 
+    // Let the D05 assessment release its slot before holding slots for the reset case.
+    const d05AssessmentId = run.result.timeline[0].assessmentId;
+    assert(d05AssessmentId);
+    await eventually(
+      () => readDecision(a, first, grantA, d05AssessmentId),
+      (result) => result.status === "COMPLETED",
+    );
+
     // Hold worker slots so one genuinely accepted assessment is still pending when reset fences it.
     workerSlots = await feDb.connect();
     await workerSlots.query("BEGIN");
