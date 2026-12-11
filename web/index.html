@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Engineering Playground</title>
+    <link rel="stylesheet" href="/app.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#main" data-copy="skip">Pular para o conteúdo</a>
+    <header>
+      <span class="brand">Engineering Playground</span>
+      <label for="language" data-copy="language">Idioma</label>
+      <select id="language">
+        <option value="pt">Português</option>
+        <option value="en">English</option>
+      </select>
+    </header>
+    <main id="main">
+      <h1 data-copy="title">Explore a demo</h1>
+      <p data-copy="description">
+        Use uma sessão de teste para explorar a loja e verificar a idempotência
+        do motor antifraude.
+      </p>
+      <div class="controls">
+        <a href="/oidc/start" id="login" data-copy="login"
+          >Entrar com conta sintética</a
+        >
+        <button id="start" type="button" disabled data-copy="start">
+          Iniciar sessão
+        </button>
+        <button id="logout" type="button" hidden data-copy="logout">
+          Sair
+        </button>
+      </div>
+      <p role="status" id="status"></p>
+      <p role="alert" id="error"></p>
+      <section id="workspace" hidden aria-labelledby="session-label">
+        <div class="session">
+          <div>
+            <h2 id="session-label" tabindex="-1" data-copy="session">
+              Sua sessão
+            </h2>
+            <p id="generation"></p>
+          </div>
+          <button type="button" id="reset" data-copy="reset">
+            Restaurar dados de teste
+          </button>
+        </div>
+        <div class="panels">
+          <section aria-labelledby="store-label" class="panel">
+            <h2 id="store-label" data-copy="catalog">Catálogo</h2>
+            <ul id="catalog"></ul>
+            <h3 data-copy="cart">Carrinho</h3>
+            <ul id="cart"></ul>
+          </section>
+          <section aria-labelledby="scenario-label" class="panel">
+            <h2 id="scenario-label" data-copy="scenario">
+              Idempotência da avaliação
+            </h2>
+            <p data-copy="scenarioHelp">
+              O cenário envia cinco solicitações iguais e repete a chave com um
+              conteúdo diferente.
+            </p>
+            <button type="button" id="run" data-copy="run">
+              Executar cenário
+            </button>
+            <p id="run-result" role="status"></p>
+            <ol id="observations" aria-label="Tentativas"></ol>
+          </section>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,103 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as pause } from "node:timers/promises";
+import { test } from "node:test";
+import { chromium, expect } from "@playwright/test";
+
+const origin = "http://127.0.0.1:9877";
+test(
+  "the local browser journey opens a scoped cart and runs and resets the Playground",
+  { timeout: 60_000 },
+  async (t) => {
+    const child = spawn(process.execPath, ["dist/main.js"], {
+      env: { ...process.env, DEMO_PORT: "9877" },
+      stdio: "inherit",
+    });
+    t.after(async () => {
+      if (child.exitCode !== null) return;
+      const done = once(child, "exit");
+      child.kill("SIGTERM");
+      assert.equal((await done)[0], 0);
+    });
+    for (let count = 0; count < 50; count++) {
+      if ((await fetch(origin + "/health/live").catch(() => undefined))?.ok)
+        break;
+      await pause(100);
+    }
+    const browser = await chromium.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({
+      viewport: { width: 390, height: 844 },
+    });
+    await page.goto(origin);
+    await page.keyboard.press("Tab");
+    await expect(
+      page.getByRole("link", { name: "Pular para o conteúdo" }),
+    ).toBeFocused();
+    await expect(
+      page.getByRole("button", { name: "Iniciar sessão" }),
+    ).toBeDisabled();
+    await page
+      .getByRole("link", { name: "Entrar com conta sintética" })
+      .click();
+    await page.locator("#username").fill("synthetic-user");
+    await page
+      .locator("#password")
+      .fill(process.env.KEYCLOAK_SYNTHETIC_PASSWORD);
+    await page.locator("#kc-login").click();
+    await expect(
+      page.getByRole("button", { name: "Iniciar sessão" }),
+    ).toBeEnabled();
+    const cookie = (await page.context().cookies(origin)).find(
+      (item) => item.name === "demo_session",
+    );
+    assert(
+      cookie?.httpOnly &&
+        cookie.sameSite === "Lax" &&
+        /^[A-Za-z0-9_-]{43}$/.test(cookie.value),
+    );
+    assert.equal(
+      (
+        await page.request.post(origin + "/v1/sessions", {
+          headers: { Origin: "http://127.0.0.1:1" },
+        })
+      ).status(),
+      403,
+    );
+    await page.getByRole("button", { name: "Iniciar sessão" }).click();
+    await expect(page.getByText("Geração 1", { exact: false })).toBeVisible();
+    assert.equal(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+      390,
+    );
+    await page
+      .getByRole("button", { name: "Adicionar Mochila Serra 24 L" })
+      .click();
+    await expect(page.locator("#cart")).toContainText("1 × Mochila Serra 24 L");
+    await page.getByRole("combobox", { name: "Idioma" }).selectOption("en");
+    await expect(page.getByRole("heading", { name: "Catalog" })).toBeVisible();
+    await expect(page.locator("#cart")).toContainText(
+      "1 × Serra 24 L Backpack",
+    );
+    await page.getByRole("button", { name: "Run scenario" }).click();
+    await expect(page.locator("#run-result")).toContainText("Scenario passed");
+    await expect(
+      page.getByRole("list", { name: "Attempts" }).locator("li"),
+    ).toHaveCount(6);
+    await expect(
+      page.getByRole("list", { name: "Attempts" }).locator("li").last(),
+    ).toContainText("409");
+    page.once("dialog", (dialog) => dialog.accept());
+    await page.getByRole("button", { name: "Restore test data" }).click();
+    await expect(
+      page.getByText("Generation 2", { exact: false }),
+    ).toBeVisible();
+    await expect(page.locator("#cart")).toHaveText("Your cart is empty.");
+    await expect(page.locator("#run-result")).toBeEmpty();
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(
+      page.getByRole("link", { name: "Sign in with a synthetic account" }),
+    ).toBeVisible();
+  },
+);
