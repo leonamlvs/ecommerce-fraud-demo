@@ -1,0 +1,133 @@
+:root {
+  color-scheme: light;
+  font:
+    100% / 1.55 system-ui,
+    sans-serif;
+  color: #102220;
+  background: #f3f7f5;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+header,
+main {
+  width: min(calc(100% - 2rem), 70rem);
+  margin-inline: auto;
+}
+header {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  padding: 1rem 0;
+  border-bottom: 1px solid #a5b9b1;
+}
+.brand {
+  font-weight: 700;
+  margin-inline-end: auto;
+}
+select,
+button {
+  font: inherit;
+}
+select,
+button,
+.controls a {
+  border: 1px solid #47635d;
+  border-radius: 0.4rem;
+  padding: 0.4rem 0.65rem;
+}
+button,
+.controls a {
+  background: #12453e;
+  color: white;
+  cursor: pointer;
+}
+button:disabled {
+  color: #344b45;
+  background: #dce8e3;
+  cursor: default;
+}
+:focus-visible {
+  outline: 3px solid #865008;
+  outline-offset: 3px;
+}
+main {
+  padding-bottom: 3rem;
+}
+h1 {
+  font-size: clamp(2.3rem, 8vw, 4rem);
+  margin: 2rem 0 0.4rem;
+  line-height: 1.07;
+}
+h2,
+h3 {
+  margin-block: 0 0.55rem;
+}
+.controls,
+.session {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+.session {
+  justify-content: space-between;
+  margin-bottom: 1rem;
+}
+.session p {
+  margin: 0;
+}
+.panels {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+.panel {
+  min-width: 0;
+  padding: 1rem;
+  border-radius: 0.8rem;
+  border: 1px solid #a5b9b1;
+  background: white;
+}
+#catalog,
+#cart {
+  list-style: none;
+  padding: 0;
+}
+#catalog li {
+  display: flex;
+  align-items: center;
+  padding-block: 0.5rem;
+  gap: 0.5rem;
+  justify-content: space-between;
+  border-bottom: 1px solid #dce8e3;
+}
+#error {
+  color: #952920;
+}
+#observations {
+  padding-inline-start: 1.5rem;
+  overflow-wrap: anywhere;
+}
+.skip {
+  position: absolute;
+  transform: translateY(-150%);
+}
+.skip:focus {
+  transform: translateY(0);
+  background: white;
+  color: #122800;
+  padding: 0.6rem;
+  z-index: 1;
+}
+[hidden] {
+  display: none !important;
+}
+@media (max-width: 44rem) {
+  .panels {
+    grid-template-columns: 1fr;
+  }
+}
