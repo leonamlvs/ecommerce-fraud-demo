@@ -1,0 +1,45 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 128
+    spike_limit_mib: 32
+  attributes/privacy:
+    actions:
+      - key: order.id
+        action: delete
+      - key: assessment.id
+        action: delete
+connectors:
+  span_metrics:
+    namespace: demo.trace
+    metrics_flush_interval: 5s
+    aggregation_cardinality_limit: 250
+    resource_metrics_key_attributes: [service.name]
+    histogram:
+      unit: ms
+
+exporters:
+  otlp_grpc/jaeger:
+    endpoint: jaeger:4317
+    sending_queue:
+      batch: {}
+    tls:
+      insecure: true
+  prometheus:
+    endpoint: 0.0.0.0:9464
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/privacy]
+      exporters: [otlp_grpc/jaeger, span_metrics]
+    metrics:
+      receivers: [span_metrics]
+      exporters: [prometheus]
