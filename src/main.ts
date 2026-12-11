@@ -1,6 +1,7 @@
 import { createDatabase, createPool } from "./database.js";
 import { createGrants, createIdentity } from "./identity.js";
 import { productClients, resetWorker } from "./products.js";
+import { browserSession } from "./browser.js";
 import { createDemoServer } from "./server.js";
 
 function env(name: string) {
@@ -14,11 +15,16 @@ if (process.env.NODE_ENV === "production")
 const port = Number(process.env.DEMO_PORT ?? 53008);
 if (!Number.isInteger(port) || port < 1 || port > 65535)
   throw new Error("Invalid demo port");
-const auth = createIdentity(
-  env("DEMO_OIDC_ISSUER"),
-  env("DEMO_OIDC_CLIENT_ID"),
-  env("DEMO_OIDC_CLIENT_SECRET"),
-);
+const oidc = {
+  issuer: env("DEMO_OIDC_ISSUER"),
+  clientId: env("DEMO_OIDC_CLIENT_ID"),
+  secret: env("DEMO_OIDC_CLIENT_SECRET"),
+};
+const auth = createIdentity(oidc.issuer, oidc.clientId, oidc.secret);
+const browser =
+  port === 9877
+    ? browserSession({ ...oidc, origin: "http://127.0.0.1:9877" }, auth)
+    : undefined;
 const grants = createGrants(
   env("DEMO_GRANT_SECRET"),
   env("DEMO_FRAUD_TENANT_ID"),
@@ -38,7 +44,7 @@ const pool = createPool(env("DEMO_DATABASE_URL"));
 pool.on("error", () => console.warn("Demo coordinator database unavailable"));
 await pool.query("SELECT 'demo_session'::regclass, 'demo_run'::regclass");
 const db = createDatabase(pool);
-const server = createDemoServer(db, auth, grants, clients);
+const server = createDemoServer(db, auth, grants, clients, browser);
 const stop = resetWorker(db, clients);
 server.listen(port, "127.0.0.1");
 function shutdown() {

@@ -3,6 +3,7 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
+import type { browserSession } from "./browser.js";
 import { ready, runView, view, type Database } from "./database.js";
 import { type createGrants, type createIdentity } from "./identity.js";
 import { type ProductClients } from "./products.js";
@@ -76,6 +77,7 @@ export function createDemoServer(
   auth: ReturnType<typeof createIdentity>,
   grants: ReturnType<typeof createGrants>,
   clients: ProductClients,
+  browser?: ReturnType<typeof browserSession>,
 ) {
   return createServer(
     { requestTimeout: 10_000, headersTimeout: 5000 },
@@ -83,11 +85,19 @@ export function createDemoServer(
       void (async () => {
         const url = new URL(req.url ?? "/", "http://127.0.0.1");
         const method = req.method ?? "";
+        if (
+          url.origin === "http://127.0.0.1" &&
+          !url.hash &&
+          (await browser?.serve(req, res, url))
+        )
+          return;
         if (url.origin !== "http://127.0.0.1" || url.search || url.hash)
           throw invalid();
         if (url.pathname === "/health/live" && method === "GET")
           return json(res, 200, { status: "ok" });
-        const subject = await auth(header(req, "authorization"));
+        const subject = await auth(
+          browser ? browser.authorization(req) : header(req, "authorization"),
+        );
         if (url.pathname === prefix && method === "POST") {
           const key = header(req, "idempotency-key") ?? "";
           if (!uuid.test(key)) throw invalid();
