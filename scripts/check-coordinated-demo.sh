@@ -4,6 +4,12 @@ set -euo pipefail
 demo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 ec="$(cd -- "${1:?Pass a built e-commerce checkout}" && pwd)"
 fe="$(cd -- "${2:?Pass a built Fraud Engine checkout}" && pwd)"
+mode="${3:-test}"
+case "$mode" in
+  test) ;;
+  serve) : "${KEYCLOAK_SYNTHETIC_PASSWORD:?Set a disposable local visitor password}" ;;
+  *) echo 'Expected test or serve' >&2; exit 2 ;;
+esac
 scratch="$(mktemp -d)"
 suffix="$(openssl rand -hex 6)"
 ec_compose=(docker compose --env-file /dev/null -f "$ec/compose.yaml" -p "ec-reset-$suffix" --profile identity)
@@ -29,6 +35,7 @@ cleanup() {
 trap cleanup EXIT
 
 for name in POSTGRES_PASSWORD POSTGRES_RUNTIME_PASSWORD DEMO_POSTGRES_PASSWORD KEYCLOAK_DB_PASSWORD KEYCLOAK_ADMIN_PASSWORD   KEYCLOAK_OPERATOR_CLIENT_SECRET KEYCLOAK_OPERATOR_PASSWORD KEYCLOAK_SECOND_OPERATOR_PASSWORD KEYCLOAK_POLICY_AUTHOR_PASSWORD   KEYCLOAK_POLICY_APPROVER_PASSWORD KEYCLOAK_POLICY_PUBLISHER_PASSWORD KEYCLOAK_WEB_CLIENT_SECRET KEYCLOAK_API_CLIENT_SECRET   KEYCLOAK_SERVICE_A_SECRET KEYCLOAK_SERVICE_B_SECRET KEYCLOAK_DEMO_ADMIN_SECRET KEYCLOAK_DEMO_WEB_SECRET KEYCLOAK_SYNTHETIC_PASSWORD   DEMO_GRANT_SECRET; do
+  if [[ "$mode" == "serve" && "$name" == "KEYCLOAK_SYNTHETIC_PASSWORD" ]]; then continue; fi
   export "$name=$(openssl rand -hex 32)"
 done
 export EC_ADMIN_DATABASE_URL="postgresql://ecommerce:$POSTGRES_PASSWORD@127.0.0.1:57531/ecommerce"
@@ -88,6 +95,10 @@ pids+=("$!")
 for origin in "$EC_ORIGIN" "$FE_ORIGIN"; do
   curl -fsS --retry 12 --retry-connrefused --retry-delay 1 "$origin/health/ready" >/dev/null
 done
-(cd "$demo" && node --test test/coordinated.integration.mjs)
-
-(cd "$demo" && node --test test/browser.integration.mjs)
+if [[ "$mode" == "serve" ]]; then
+  echo 'Open http://127.0.0.1:9877 and sign in as synthetic-user using the disposable password you supplied.'
+  (cd "$demo" && exec npm run start:browser)
+else
+  (cd "$demo" && node --test test/coordinated.integration.mjs)
+  (cd "$demo" && node --test test/browser.integration.mjs)
+fi
