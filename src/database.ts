@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
+import { assessmentRetry, type RunResult } from "./playground.js";
 import {
   loopback,
   Problem,
@@ -54,6 +55,20 @@ export async function migrate(pool: Pool) {
         CHECK ((lease IS NULL) = (lease_until IS NULL))
       );
       CREATE INDEX IF NOT EXISTS demo_reset_work ON demo_reset (next_attempt) WHERE attempts < 5;
+      CREATE TABLE IF NOT EXISTS demo_run (
+        id uuid PRIMARY KEY,
+        session_id uuid NOT NULL REFERENCES demo_session(id),
+        generation integer NOT NULL CHECK (generation >= 1),
+        client_key uuid NOT NULL,
+        scenario_id text NOT NULL CHECK (scenario_id = '${assessmentRetry}'),
+        status text NOT NULL CHECK (status IN ('RUNNING','PASSED','FAILED','EXPIRED')),
+        started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+        deadline_at timestamptz NOT NULL,
+        result jsonb,
+        UNIQUE(session_id, generation, client_key),
+        CHECK ((status IN ('PASSED','FAILED')) = (result IS NOT NULL))
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS demo_run_active ON demo_run(session_id) WHERE status = 'RUNNING';
     `);
     await client.query("COMMIT");
   } catch (error) {
@@ -84,6 +99,28 @@ type Operation = {
 };
 export type Claim = Operation & { expires_at: Date; lease: string };
 export type { Session };
+
+type Run = {
+  id: string;
+  generation: number;
+  scenario_id: string;
+  status: "RUNNING" | "PASSED" | "FAILED" | "EXPIRED";
+  started_at: Date;
+  deadline_at: Date;
+  result: RunResult | null;
+};
+
+export function runView(run: Run) {
+  return {
+    runId: run.id,
+    generation: run.generation,
+    scenarioId: run.scenario_id,
+    status: run.status,
+    startedAt: run.started_at,
+    deadlineAt: run.deadline_at,
+    result: run.result,
+  };
+}
 
 const selection = "*, expires_at <= clock_timestamp() AS expired";
 const inProgress = "('PROVISIONING','RESETTING','RESET_FAILED')";
@@ -260,6 +297,10 @@ export function createDatabase(pool: Pool) {
           ).rows[0],
         );
         await newOperation(client, sessionId, resetId, generation);
+        await client.query(
+          "UPDATE demo_run SET status = 'EXPIRED' WHERE session_id = $1 AND status = 'RUNNING'",
+          [sessionId],
+        );
         return { ...view(updated), resetId, resetGeneration: generation };
       });
     },
@@ -286,6 +327,105 @@ export function createDatabase(pool: Pool) {
             )
           ).rows[0],
         );
+      });
+    },
+    startRun(session: Session, key: string) {
+      return transaction(async (client) => {
+        const current = ready(
+          await owned(client, session.owner, session.id, true),
+        );
+        if (
+          current.generation !== session.generation ||
+          current.membership_version !== session.membership_version ||
+          current.role !== "participant"
+        )
+          throw new Problem(403, "GRANT_REVOKED");
+        await client.query(
+          `UPDATE demo_run SET status = 'EXPIRED' WHERE session_id = $1 AND status = 'RUNNING'
+          AND deadline_at <= clock_timestamp()`,
+          [session.id],
+        );
+        const prior = (
+          await client.query<Run>(
+            `SELECT * FROM demo_run WHERE session_id = $1 AND generation = $2 AND client_key = $3`,
+            [session.id, session.generation, key],
+          )
+        ).rows[0];
+        if (prior) return { run: prior, created: false };
+        const limits = (
+          await client.query<{ active: boolean; full: boolean }>(
+            `SELECT count(*) >= 20 AS full,
+          coalesce(bool_or(status = 'RUNNING'), false) AS active FROM demo_run WHERE session_id = $1`,
+            [session.id],
+          )
+        ).rows[0];
+        if (limits?.full || limits?.active)
+          throw new Problem(
+            429,
+            limits.full ? "RUN_QUOTA_EXCEEDED" : "RUN_IN_PROGRESS",
+          );
+        const run = required(
+          (
+            await client.query<Run>(
+              `INSERT INTO demo_run (id,session_id,generation,client_key,scenario_id,status,deadline_at)
+          VALUES ($1,$2,$3,$4,$5,'RUNNING',least($6::timestamptz, clock_timestamp() + interval '30 seconds')) RETURNING *`,
+              [
+                randomUUID(),
+                session.id,
+                session.generation,
+                key,
+                assessmentRetry,
+                session.expires_at,
+              ],
+            )
+          ).rows[0],
+        );
+        return { run, created: true };
+      });
+    },
+    async readRun(session: Session, runId: string) {
+      const {
+        rows: [run],
+      } = await pool.query<Run>(
+        `SELECT id,generation,scenario_id,started_at,deadline_at,result,
+        CASE WHEN status = 'RUNNING' AND deadline_at <= clock_timestamp() THEN 'EXPIRED' ELSE status END AS status
+        FROM demo_run WHERE session_id = $1 AND generation = $2 AND id = $3`,
+        [session.id, session.generation, runId],
+      );
+      if (!run) throw new Problem(404, "RUN_NOT_FOUND");
+      return run;
+    },
+    finishRun(
+      session: Session,
+      runId: string,
+      passed: boolean,
+      result: RunResult,
+    ) {
+      return transaction(async (client) => {
+        const current = await owned(client, session.owner, session.id, true);
+        if (
+          current.expired ||
+          current.state !== "READY" ||
+          current.generation !== session.generation ||
+          current.membership_version !== session.membership_version
+        )
+          throw new Problem(409, "RUN_NO_LONGER_ACTIVE");
+        const {
+          rows: [run],
+        } = await client.query<Run>(
+          `UPDATE demo_run SET status = $4, result = $5
+          WHERE session_id = $1 AND generation = $2 AND id = $3 AND status = 'RUNNING'
+            AND deadline_at > clock_timestamp() RETURNING *`,
+          [
+            session.id,
+            session.generation,
+            runId,
+            passed ? "PASSED" : "FAILED",
+            result,
+          ],
+        );
+        if (!run) throw new Problem(409, "RUN_NO_LONGER_ACTIVE");
+        return run;
       });
     },
     async claim() {

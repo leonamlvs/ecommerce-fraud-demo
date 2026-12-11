@@ -337,6 +337,99 @@ test(
     await changeCart(a, first, grantA, 3);
     const otherCart = await changeCart(b, second, grantB, 2);
 
+    const scenario = "D05_ASSESSMENT";
+    const startRun = (
+      user,
+      path,
+      grant,
+      status,
+      data = { scenarioId: scenario },
+      key = randomUUID(),
+    ) =>
+      call(user, path + "/runs", status, { method: "POST", grant, data, key });
+    assert.deepEqual(
+      await call(a, first + "/scenarios", 200, { grant: grantA }),
+      { scenarios: [{ id: scenario, submissions: 5 }] },
+    );
+    await startRun(a, first, grantA, 400, { scenarioId: "UNKNOWN" });
+    await startRun(a, first, grantA, 400, {
+      scenarioId: scenario,
+      submissions: 6,
+    });
+
+    const expiredRun = randomUUID();
+    await demoDb.query(
+      `INSERT INTO demo_run (id,session_id,generation,client_key,scenario_id,status,deadline_at)
+      VALUES ($1,$2,1,$3,$4,'RUNNING',clock_timestamp()+interval '30 seconds')`,
+      [expiredRun, createdA.sessionId, randomUUID(), scenario],
+    );
+    assert.equal(
+      (await startRun(a, first, grantA, 429)).code,
+      "RUN_IN_PROGRESS",
+    );
+    await demoDb.query(
+      "UPDATE demo_run SET deadline_at = clock_timestamp()-interval '1 second' WHERE id = $1",
+      [expiredRun],
+    );
+    assert.equal(
+      (await call(a, first + "/runs/" + expiredRun, 200, { grant: grantA }))
+        .status,
+      "EXPIRED",
+    );
+
+    const scenarioKey = randomUUID();
+    const run = await startRun(
+      a,
+      first,
+      grantA,
+      201,
+      { scenarioId: scenario },
+      scenarioKey,
+    );
+    assert.equal(run.status, "PASSED");
+    assert.deepEqual(run.result.metrics, {
+      matchingReceipts: 5,
+      distinctAssessments: 1,
+      conflictingRequestRejected: true,
+    });
+    assert.deepEqual(
+      run.result.timeline.map((event) => event.httpStatus),
+      [202, 202, 202, 202, 202, 409],
+    );
+    assert.equal(
+      (
+        await feDb.query(
+          `SELECT count(*)::int AS count FROM assessment_acceptance
+      WHERE session_id = $1 AND generation = 1 AND external_order_id = $2`,
+          [createdA.sessionId, run.runId],
+        )
+      ).rows[0].count,
+      1,
+    );
+    assert.deepEqual(
+      await startRun(
+        a,
+        first,
+        grantA,
+        200,
+        { scenarioId: scenario },
+        scenarioKey,
+      ),
+      run,
+    );
+    await call(b, second + "/runs/" + run.runId, 404, { grant: grantB });
+    for (let count = 0; count < 20; count++) {
+      await demoDb.query(
+        `INSERT INTO demo_run (id,session_id,generation,client_key,scenario_id,status,deadline_at)
+        VALUES ($1,$2,1,$3,$4,'EXPIRED',clock_timestamp())`,
+        [randomUUID(), createdB.sessionId, randomUUID(), scenario],
+      );
+    }
+    assert.equal(
+      (await startRun(b, second, grantB, 429)).code,
+      "RUN_QUOTA_EXCEEDED",
+    );
+
     const submit = (user, path, token, assessment) =>
       call(user, path + "/assessments", 202, {
         method: "POST",
@@ -478,6 +571,7 @@ test(
     );
     assert.equal(await storedCatalogSize(createdA.sessionId, 2), 8);
     await readDecision(a, first, fresh, old.assessmentId, 404);
+    await call(a, first + "/runs/" + run.runId, 404, { grant: fresh });
     await call(a, first + "/cart", 403, { grant: grantA });
 
     await workerSlots.query("ROLLBACK");

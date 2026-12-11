@@ -3,10 +3,15 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
-import { ready, view, type Database } from "./database.js";
+import { ready, runView, view, type Database } from "./database.js";
 import { type createGrants, type createIdentity } from "./identity.js";
 import { type ProductClients } from "./products.js";
 import { object, Problem, uuid, type Product } from "./protocol.js";
+import {
+  assessmentRetry,
+  runAssessmentRetry,
+  scenarios,
+} from "./playground.js";
 
 const prefix = "/v1/sessions";
 function json(res: ServerResponse, status: number, value: unknown) {
@@ -126,6 +131,50 @@ export function createDemoServer(
         if (tail === "grant" && method === "POST")
           return json(res, 200, grants.issue(session));
         grants.require(header(req, "x-demo-grant"), session);
+        if (tail === "scenarios" && method === "GET")
+          return json(res, 200, { scenarios });
+        const runId = tail?.match(/^runs\/([a-f0-9-]+)$/)?.[1];
+        if (runId && uuid.test(runId) && method === "GET")
+          return json(res, 200, runView(await db.readRun(session, runId)));
+        if (tail === "runs" && method === "POST") {
+          if (session.role !== "participant")
+            throw new Problem(403, "ROLE_FORBIDDEN");
+          const input = await body(req);
+          const key = header(req, "idempotency-key") ?? "";
+          if (
+            !uuid.test(key) ||
+            !object(input) ||
+            Object.keys(input).length !== 1 ||
+            input.scenarioId !== assessmentRetry
+          )
+            throw invalid();
+          const { run, created } = await db.startRun(session, key);
+          if (!created)
+            return json(
+              res,
+              run.status === "RUNNING" ? 202 : 200,
+              runView(run),
+            );
+          const { passed, ...result } = await runAssessmentRetry(
+            clients,
+            { sessionId, generation: session.generation, runId: run.id },
+            async () => {
+              const current = await db.read(subject, sessionId);
+              return (
+                !current.expired &&
+                current.state === "READY" &&
+                current.membership_version === session.membership_version &&
+                current.generation === session.generation &&
+                (await db.readRun(session, run.id)).status === "RUNNING"
+              );
+            },
+          );
+          return json(
+            res,
+            201,
+            runView(await db.finishRun(session, run.id, passed, result)),
+          );
+        }
         if (tail === "role" && method === "PUT") {
           const input = await body(req);
           if (
