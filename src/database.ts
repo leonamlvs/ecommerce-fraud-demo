@@ -1,0 +1,381 @@
+import { randomUUID } from "node:crypto";
+import { Pool, type PoolClient } from "pg";
+import {
+  loopback,
+  Problem,
+  type Product,
+  type Role,
+  type State,
+} from "./protocol.js";
+
+export function createPool(value: string) {
+  const url = loopback(value, "postgresql:");
+  if (url.search || url.pathname !== "/demo")
+    throw new Error("The coordinator requires its own demo database");
+  return new Pool({
+    connectionString: url.href,
+    statement_timeout: 3500,
+    connectionTimeoutMillis: 2500,
+  });
+}
+
+export async function migrate(pool: Pool) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended('demo-schema',0))",
+    );
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS demo_session (
+        id uuid PRIMARY KEY,
+        owner text NOT NULL CHECK (owner ~ '^[0-9a-f]{64}$'),
+        create_key uuid NOT NULL,
+        generation integer NOT NULL CHECK (generation >= 1),
+        state text NOT NULL CHECK (state IN ('PROVISIONING','READY','RESETTING','RESET_FAILED','EXPIRED')),
+        role text NOT NULL DEFAULT 'participant' CHECK (role IN ('participant','viewer')),
+        membership_version integer NOT NULL DEFAULT 1 CHECK (membership_version >= 1),
+        expires_at timestamptz NOT NULL,
+        UNIQUE(owner, create_key)
+      );
+      CREATE INDEX IF NOT EXISTS demo_sessions_by_owner ON demo_session (owner, expires_at);
+      CREATE TABLE IF NOT EXISTS demo_reset (
+        session_id uuid NOT NULL REFERENCES demo_session(id),
+        id uuid NOT NULL,
+        generation integer NOT NULL CHECK (generation >= 1),
+        ec_phase integer NOT NULL DEFAULT 0 CHECK (ec_phase BETWEEN 0 AND 3),
+        fe_phase integer NOT NULL DEFAULT 0 CHECK (fe_phase BETWEEN 0 AND 3),
+        attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 5),
+        lease uuid,
+        lease_until timestamptz,
+        next_attempt timestamptz NOT NULL DEFAULT clock_timestamp(),
+        PRIMARY KEY(session_id, id),
+        UNIQUE(session_id, generation),
+        CHECK ((lease IS NULL) = (lease_until IS NULL))
+      );
+      CREATE INDEX IF NOT EXISTS demo_reset_work ON demo_reset (next_attempt) WHERE attempts < 5;
+    `);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+type Session = {
+  id: string;
+  owner: string;
+  generation: number;
+  state: State;
+  role: Role;
+  membership_version: number;
+  expires_at: Date;
+  expired: boolean;
+};
+type Operation = {
+  session_id: string;
+  id: string;
+  generation: number;
+  ec_phase: number;
+  fe_phase: number;
+  attempts: number;
+};
+export type Claim = Operation & { expires_at: Date; lease: string };
+export type { Session };
+
+const selection = "*, expires_at <= clock_timestamp() AS expired";
+const inProgress = "('PROVISIONING','RESETTING','RESET_FAILED')";
+
+function required<T>(row: T | undefined): T {
+  if (!row) throw new Problem(404, "SESSION_NOT_FOUND");
+  return row;
+}
+
+function live(session: Session) {
+  if (session.expired || session.state === "EXPIRED")
+    throw new Problem(410, "SESSION_EXPIRED");
+  return session;
+}
+
+export function ready(session: Session) {
+  live(session);
+  if (session.state !== "READY") throw new Problem(409, "SESSION_NOT_READY");
+  return session;
+}
+
+export function view(session: Session) {
+  return {
+    sessionId: session.id,
+    generation: session.generation,
+    role: session.role,
+    state: session.expired ? "EXPIRED" : session.state,
+    expiresAt: session.expires_at.toISOString(),
+  };
+}
+
+export function createDatabase(pool: Pool) {
+  async function transaction<T>(effect: (client: PoolClient) => Promise<T>) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const result = await effect(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+  async function owned(
+    client: Pool | PoolClient,
+    subject: string,
+    sessionId: string,
+    lock = false,
+  ) {
+    return required(
+      (
+        await client.query<Session>(
+          `SELECT ${selection} FROM demo_session WHERE owner = $1 AND id = $2 ${lock ? "FOR UPDATE" : ""}`,
+          [subject, sessionId],
+        )
+      ).rows[0],
+    );
+  }
+  async function newOperation(
+    client: PoolClient,
+    sessionId: string,
+    resetId: string,
+    generation: number,
+  ) {
+    await client.query(
+      "INSERT INTO demo_reset (session_id,id,generation) VALUES ($1,$2,$3)",
+      [sessionId, resetId, generation],
+    );
+  }
+  async function resumeExhausted(client: PoolClient, session: Session) {
+    if (!session.expired && session.state === "RESET_FAILED") {
+      await client.query(
+        `
+        UPDATE demo_reset SET attempts = 0, lease = NULL, lease_until = NULL
+        WHERE session_id = $1 AND generation = $2 AND attempts = 5
+          AND next_attempt <= clock_timestamp()
+          AND (lease_until IS NULL OR lease_until <= clock_timestamp())
+      `,
+        [session.id, session.generation],
+      );
+    }
+  }
+  return {
+    read: (subject: string, sessionId: string) =>
+      owned(pool, subject, sessionId),
+    create(subject: string, key: string) {
+      return transaction(async (client) => {
+        await client.query(
+          "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+          [subject],
+        );
+        const prior = (
+          await client.query<Session>(
+            `SELECT ${selection} FROM demo_session WHERE owner = $1 AND create_key = $2`,
+            [subject, key],
+          )
+        ).rows[0];
+        if (prior) {
+          const existing = await owned(client, subject, prior.id, true);
+          if (existing.generation === 1)
+            await resumeExhausted(client, existing);
+          return existing;
+        }
+        const limit = (
+          await client.query<{ full: boolean }>(
+            "SELECT count(*) >= 4 AS full FROM demo_session WHERE owner = $1 AND expires_at > clock_timestamp()",
+            [subject],
+          )
+        ).rows[0];
+        if (limit?.full) throw new Problem(429, "SESSION_LIMIT");
+        const id = randomUUID();
+        const session = required(
+          (
+            await client.query<Session>(
+              `INSERT INTO demo_session (id,owner,create_key,generation,state,expires_at)
+           VALUES ($1,$2,$3,1,'PROVISIONING',date_trunc('milliseconds', clock_timestamp()) + interval '1 hour')
+           RETURNING ${selection}`,
+              [id, subject, key],
+            )
+          ).rows[0],
+        );
+        await newOperation(client, id, randomUUID(), 1);
+        return session;
+      });
+    },
+    reset(
+      subject: string,
+      sessionId: string,
+      resetId: string,
+      expectedGeneration: number,
+    ) {
+      return transaction(async (client) => {
+        const session = live(await owned(client, subject, sessionId, true));
+        if (session.role !== "participant")
+          throw new Problem(403, "ROLE_FORBIDDEN");
+        const previous = (
+          await client.query<Operation>(
+            "SELECT * FROM demo_reset WHERE session_id = $1 AND id = $2",
+            [sessionId, resetId],
+          )
+        ).rows[0];
+        if (previous) {
+          if (previous.generation !== expectedGeneration + 1)
+            throw new Problem(409, "RESET_CONFLICT");
+          if (previous.generation === session.generation)
+            await resumeExhausted(client, session);
+          return {
+            ...view(session),
+            resetId,
+            resetGeneration: previous.generation,
+          };
+        }
+        ready(session);
+        if (session.generation !== expectedGeneration)
+          throw new Problem(409, "RESET_CONFLICT");
+        const generation = expectedGeneration + 1;
+        const tooSoon = (
+          await client.query<{ too_soon: boolean }>(
+            "SELECT next_attempt > clock_timestamp() - interval '1 second' AS too_soon FROM demo_reset WHERE session_id = $1 AND generation = $2",
+            [sessionId, expectedGeneration],
+          )
+        ).rows[0];
+        if (tooSoon?.too_soon) throw new Problem(429, "RESET_RATE_LIMIT");
+        const updated = required(
+          (
+            await client.query<Session>(
+              `UPDATE demo_session SET generation = $2, state = 'RESETTING',
+            membership_version = membership_version + 1 WHERE id = $1 RETURNING ${selection}`,
+              [sessionId, generation],
+            )
+          ).rows[0],
+        );
+        await newOperation(client, sessionId, resetId, generation);
+        return { ...view(updated), resetId, resetGeneration: generation };
+      });
+    },
+    switchRole(
+      subject: string,
+      sessionId: string,
+      generation: number,
+      version: number,
+      role: Role,
+    ) {
+      return transaction(async (client) => {
+        const session = ready(await owned(client, subject, sessionId, true));
+        if (
+          session.generation !== generation ||
+          session.membership_version !== version
+        )
+          throw new Problem(403, "GRANT_REVOKED");
+        return required(
+          (
+            await client.query<Session>(
+              `UPDATE demo_session SET role = $2, membership_version = membership_version + 1
+           WHERE id = $1 RETURNING ${selection}`,
+              [sessionId, role],
+            )
+          ).rows[0],
+        );
+      });
+    },
+    async claim() {
+      const lease = randomUUID();
+      const { rows } = await pool.query<Claim>(
+        `
+        WITH candidate AS (
+          SELECT r.session_id,r.id,s.expires_at FROM demo_reset r
+          JOIN demo_session s ON s.id = r.session_id AND s.generation = r.generation
+          WHERE s.state IN ${inProgress} AND s.expires_at > clock_timestamp()
+            AND r.next_attempt <= clock_timestamp() AND r.attempts < 5
+            AND (r.lease_until IS NULL OR r.lease_until <= clock_timestamp())
+          ORDER BY r.next_attempt, r.session_id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
+        )
+        UPDATE demo_reset r SET attempts = r.attempts + 1, lease = $1,
+          lease_until = clock_timestamp() + interval '15 seconds'
+        FROM candidate c WHERE r.session_id = c.session_id AND r.id = c.id
+        RETURNING r.*,c.expires_at
+      `,
+        [lease],
+      );
+      return rows[0];
+    },
+    async acknowledge(claim: Claim, product: Product, phase: number) {
+      const field = product === "ecommerce" ? "ec_phase" : "fe_phase";
+      const { rowCount } = await pool.query(
+        `
+        UPDATE demo_reset r SET ${field} = $4, lease_until = clock_timestamp() + interval '15 seconds'
+        FROM demo_session s WHERE r.session_id = $1 AND r.id = $2 AND r.lease = $3
+          AND r.lease_until > clock_timestamp() AND r.${field} = $4 - 1
+          AND s.id = r.session_id AND s.generation = r.generation
+          AND s.expires_at > clock_timestamp() AND s.state IN ${inProgress}
+      `,
+        [claim.session_id, claim.id, claim.lease, phase],
+      );
+      return rowCount === 1;
+    },
+    settle(claim: Claim, completed: boolean) {
+      return transaction(async (client) => {
+        const session = (
+          await client.query<Session>(
+            `SELECT ${selection} FROM demo_session WHERE id = $1 AND generation = $2 FOR UPDATE`,
+            [claim.session_id, claim.generation],
+          )
+        ).rows[0];
+        if (
+          !session ||
+          session.expired ||
+          session.state === "EXPIRED" ||
+          session.state === "READY"
+        )
+          return;
+        const { rowCount } = await client.query(
+          `
+          UPDATE demo_reset SET lease = NULL, lease_until = NULL,
+            next_attempt = clock_timestamp() + ($4 * interval '1 second')
+          WHERE session_id = $1 AND id = $2 AND lease = $3 AND lease_until > clock_timestamp()
+            AND (NOT $5::boolean OR (ec_phase = 3 AND fe_phase = 3))
+        `,
+          [
+            claim.session_id,
+            claim.id,
+            claim.lease,
+            completed ? 0 : Math.min(30, 2 ** claim.attempts),
+            completed,
+          ],
+        );
+        if (rowCount !== 1) return;
+        await client.query(
+          "UPDATE demo_session SET state = $2 WHERE id = $1 AND expires_at > clock_timestamp()",
+          [claim.session_id, completed ? "READY" : "RESET_FAILED"],
+        );
+      });
+    },
+    async expire() {
+      await pool.query(`
+        WITH expired AS (
+          SELECT id FROM demo_session WHERE state <> 'EXPIRED' AND expires_at <= clock_timestamp()
+          ORDER BY expires_at, id LIMIT 16 FOR UPDATE SKIP LOCKED
+        )
+        UPDATE demo_session SET state = 'EXPIRED', membership_version = membership_version + 1
+        FROM expired WHERE demo_session.id = expired.id
+      `);
+      await pool.query(`
+        UPDATE demo_session s SET state = 'RESET_FAILED'
+        FROM demo_reset r WHERE r.session_id = s.id AND r.generation = s.generation
+          AND s.state IN ('PROVISIONING', 'RESETTING') AND s.expires_at > clock_timestamp()
+          AND r.attempts = 5 AND r.lease_until <= clock_timestamp()
+      `);
+    },
+  };
+}
+export type Database = ReturnType<typeof createDatabase>;

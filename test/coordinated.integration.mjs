@@ -1,0 +1,594 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { request as proxyRequest, createServer } from "node:http";
+import { setTimeout as pause } from "node:timers/promises";
+import { chromium } from "@playwright/test";
+import { Pool } from "pg";
+import { test } from "node:test";
+
+const env = process.env;
+const gateway = "http://127.0.0.1:" + env.DEMO_PORT;
+const db = (name) => {
+  assert.equal(new URL(env[name]).hostname, "127.0.0.1");
+  return new Pool({ connectionString: env[name] });
+};
+
+async function eventually(value, testValue, duration = 12_000) {
+  let last;
+  const until = Date.now() + duration;
+  do {
+    last = await value();
+    if (testValue(last)) return last;
+    await pause(100);
+  } while (Date.now() < until);
+  assert.fail("Unexpected final observation: " + JSON.stringify(last));
+}
+
+async function signIn(browser, username, password) {
+  const redirect = "http://127.0.0.1:9877/oidc/callback";
+  const page = await browser.newPage();
+  const verifier = randomBytes(48).toString("base64url");
+  const state = randomUUID();
+  await page.goto(
+    env.DEMO_OIDC_ISSUER +
+      "/protocol/openid-connect/auth?" +
+      new URLSearchParams({
+        client_id: env.DEMO_OIDC_CLIENT_ID,
+        response_type: "code",
+        redirect_uri: redirect,
+        scope: "openid demo:visit",
+        state,
+        code_challenge_method: "S256",
+        code_challenge: createHash("sha256")
+          .update(verifier)
+          .digest("base64url"),
+      }),
+  );
+  await page.locator("#username").fill(username);
+  await page.locator("#password").fill(password);
+  await page.locator("#kc-login").click();
+  await page.waitForURL((url) => url.origin + url.pathname === redirect, {
+    timeout: 8000,
+  });
+  const code = new URL(page.url()).searchParams;
+  assert.equal(code.get("state"), state);
+  assert(code.get("code"));
+  const response = await fetch(
+    env.DEMO_OIDC_ISSUER + "/protocol/openid-connect/token",
+    {
+      method: "POST",
+      body: new URLSearchParams({
+        client_id: env.DEMO_OIDC_CLIENT_ID,
+        client_secret: env.DEMO_OIDC_CLIENT_SECRET,
+        redirect_uri: redirect,
+        grant_type: "authorization_code",
+        code: code.get("code"),
+        code_verifier: verifier,
+      }),
+    },
+  );
+  assert.equal(response.status, 200);
+  const { access_token: token } = await response.json();
+  assert(token);
+  const inspected = await fetch(
+    env.DEMO_OIDC_ISSUER + "/protocol/openid-connect/token/introspect",
+    {
+      method: "POST",
+      body: new URLSearchParams({
+        client_id: env.DEMO_OIDC_CLIENT_ID,
+        client_secret: env.DEMO_OIDC_CLIENT_SECRET,
+        token,
+        token_type_hint: "access_token",
+      }),
+    },
+  );
+  assert.equal(inspected.status, 200);
+  const claims = await inspected.json();
+  assert.deepEqual(
+    {
+      active: claims.active,
+      issuer: claims.iss === env.DEMO_OIDC_ISSUER,
+      client: claims.client_id === env.DEMO_OIDC_CLIENT_ID,
+      type: claims.typ,
+      audience: (Array.isArray(claims.aud)
+        ? claims.aud
+        : [claims.aud]
+      ).includes(env.DEMO_OIDC_CLIENT_ID),
+      scope: claims.scope?.split(" ").includes("demo:visit"),
+      subject:
+        typeof claims.sub === "string" &&
+        /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(claims.sub),
+    },
+    {
+      active: true,
+      issuer: true,
+      client: true,
+      type: "Bearer",
+      audience: true,
+      scope: true,
+      subject: true,
+    },
+  );
+  await page.close();
+  return token;
+}
+
+async function request(
+  origin,
+  token,
+  path,
+  status,
+  { data, method = "GET", key, grant } = {},
+) {
+  const response = await fetch(origin + path, {
+    method,
+    headers: {
+      ...(token ? { Authorization: "Bearer " + token } : {}),
+      ...(data === undefined ? {} : { "Content-Type": "application/json" }),
+      ...(key ? { "Idempotency-Key": key } : {}),
+      ...(grant ? { "X-Demo-Grant": grant } : {}),
+    },
+    body: data === undefined ? undefined : JSON.stringify(data),
+  });
+  const result = await response.json();
+  assert(
+    (Array.isArray(status) ? status : [status]).includes(response.status),
+    path + " returned " + response.status + " " + JSON.stringify(result),
+  );
+  return result;
+}
+
+async function controlToken(prefix) {
+  const response = await fetch(
+    env[prefix + "_ISSUER"] + "/protocol/openid-connect/token",
+    {
+      method: "POST",
+      body: new URLSearchParams({
+        client_id: env[prefix + "_CLIENT_ID"],
+        client_secret: env[prefix + "_CLIENT_SECRET"],
+        grant_type: "client_credentials",
+        scope: "identity-audience demo:coordinate",
+      }),
+    },
+  );
+  assert.equal(response.status, 200);
+  return (await response.json()).access_token;
+}
+
+const internal = "/internal/demo/coordinated/sessions/";
+const payload = () => ({
+  schemaVersion: 1,
+  requestId: randomUUID(),
+  externalOrderId: randomUUID(),
+  orderVersion: 1,
+  customerRef: "synthetic-visitor",
+  totalMinor: 1200,
+  currency: "BRL",
+  payments: [
+    {
+      paymentId: "card-01",
+      method: "CARD",
+      amountMinor: 1200,
+      instrumentRef: "synthetic-card-01",
+    },
+  ],
+  context: { deviceRef: "synthetic-device-01", regionCode: "BR-SP" },
+});
+
+test(
+  "integrated reset recovers an interrupted activation and fences sessions, jobs and grants",
+  { timeout: 75_000 },
+  async (t) => {
+    const feDb = db("FE_ADMIN_DATABASE_URL");
+    const ecDb = db("EC_ADMIN_DATABASE_URL");
+    const demoDb = db("DEMO_DATABASE_URL");
+    let coordinator;
+    let workerSlots;
+    let failActivation = false;
+    const requests = [];
+    const proxy = createServer((req, res) => {
+      const path = req.url;
+      if (path.includes("/reset/")) requests.push(path);
+      if (failActivation && path.endsWith("/reset/activate")) {
+        req.resume();
+        return res.writeHead(503).end();
+      }
+      const upstream = proxyRequest(
+        new URL(path, env.FE_ORIGIN),
+        { method: req.method, headers: req.headers },
+        (response) => {
+          res.writeHead(response.statusCode, response.headers);
+          response.pipe(res);
+        },
+      );
+      upstream.on("error", () => res.writeHead(503).end());
+      req.pipe(upstream);
+    });
+    proxy.listen(0, "127.0.0.1");
+    await once(proxy, "listening");
+    const proxyOrigin = "http://127.0.0.1:" + proxy.address().port;
+    const callback = createServer((_request, response) => {
+      response
+        .writeHead(200, {
+          "Content-Type": "text/plain",
+          "Cache-Control": "no-store",
+        })
+        .end("OIDC callback received");
+    });
+    callback.listen(9877, "127.0.0.1");
+    await once(callback, "listening");
+    const browser = await chromium.launch();
+    async function stop() {
+      if (!coordinator || coordinator.exitCode !== null) return;
+      const ended = once(coordinator, "exit");
+      coordinator.kill("SIGTERM");
+      assert.equal((await ended)[0], 0);
+    }
+    async function start() {
+      coordinator = spawn(process.execPath, ["dist/main.js"], {
+        env: { ...env, FE_ORIGIN: proxyOrigin },
+        stdio: "inherit",
+      });
+      await eventually(
+        async () =>
+          (await fetch(gateway + "/health/live").catch(() => undefined))
+            ?.status,
+        (s) => s === 200,
+      );
+    }
+    t.after(async () => {
+      if (workerSlots) {
+        await workerSlots.query("ROLLBACK");
+        workerSlots.release();
+      }
+      await stop();
+      await browser.close();
+      proxy.closeAllConnections();
+      await new Promise((resolve) => proxy.close(resolve));
+      callback.closeAllConnections();
+      await new Promise((resolve) => callback.close(resolve));
+      await Promise.all([feDb.end(), ecDb.end(), demoDb.end()]);
+    });
+
+    const [a, b, ecService, feService] = await Promise.all([
+      signIn(browser, "synthetic-user", env.KEYCLOAK_SYNTHETIC_PASSWORD),
+      signIn(browser, "synthetic-analyst-a", env.KEYCLOAK_OPERATOR_PASSWORD),
+      controlToken("EC"),
+      controlToken("FE"),
+    ]);
+    const get = (subject, path, status = 200) =>
+      request(gateway, subject, path, status);
+    const call = (subject, path, status, options) =>
+      request(gateway, subject, path, status, options);
+    const grant = async (subject, path) =>
+      (await call(subject, path + "/grant", 200, { method: "POST" })).grant;
+    await start();
+    await get(undefined, "/v1/sessions/" + randomUUID(), 401);
+    await get(feService, "/v1/sessions/" + randomUUID(), 401);
+
+    const createA = { method: "POST", key: randomUUID() };
+    const [createdA, repeatedA, createdB] = await Promise.all([
+      call(a, "/v1/sessions", [200, 202], createA),
+      call(a, "/v1/sessions", [200, 202], createA),
+      call(b, "/v1/sessions", 202, { method: "POST", key: randomUUID() }),
+    ]);
+    assert.equal(createdA.sessionId, repeatedA.sessionId);
+    const first = "/v1/sessions/" + createdA.sessionId;
+    const second = "/v1/sessions/" + createdB.sessionId;
+    assert.notEqual(first, second);
+    await Promise.all(
+      [
+        [a, first],
+        [b, second],
+      ].map(([user, path]) =>
+        eventually(
+          () => get(user, path),
+          (x) => x.state === "READY",
+        ),
+      ),
+    );
+    await get(b, first, 404);
+    const [grantA, grantB] = await Promise.all([
+      grant(a, first),
+      grant(b, second),
+    ]);
+    await call(a, first + "/catalog", 403, { grant: grantB });
+    await call(a, first + "/catalog", 403, {
+      grant: grantA.slice(0, -3) + "abc",
+    });
+    const firstCatalog = await call(a, first + "/catalog", 200, {
+      grant: grantA,
+    });
+    const secondCatalog = await call(b, second + "/catalog", 200, {
+      grant: grantB,
+    });
+    const storedCatalogSize = async (sessionId, generation) =>
+      (
+        await ecDb.query(
+          "SELECT count(*)::int AS size FROM catalog_sku WHERE session_id=$1 AND generation=$2",
+          [sessionId, generation],
+        )
+      ).rows[0].size;
+    assert.equal(await storedCatalogSize(createdA.sessionId, 1), 8);
+    assert.equal(await storedCatalogSize(createdB.sessionId, 1), 8);
+    const catalogFacts = ({ items }) =>
+      items.map(({ id: _id, ...facts }) => facts);
+    assert.deepEqual(catalogFacts(firstCatalog), catalogFacts(secondCatalog));
+    const seedItem = firstCatalog.items.find((item) => item.available >= 3);
+    assert(seedItem);
+    const otherSku = secondCatalog.items.find(
+      (item) => item.code === seedItem.code,
+    )?.id;
+    const sku = seedItem.id;
+    assert(otherSku && otherSku !== sku);
+    const changeCart = (user, path, token, quantity, status = 200) =>
+      call(
+        user,
+        path + "/cart/items/" + (path === first ? sku : otherSku),
+        status,
+        {
+          grant: token,
+          method: "PUT",
+          data: { quantity },
+        },
+      );
+    await changeCart(a, first, grantA, 3);
+    const otherCart = await changeCart(b, second, grantB, 2);
+
+    const submit = (user, path, token, assessment) =>
+      call(user, path + "/assessments", 202, {
+        method: "POST",
+        key: assessment.requestId,
+        grant: token,
+        data: assessment,
+      });
+    const bDecision = await submit(b, second, grantB, payload());
+    const readDecision = (user, path, token, id, status = 200) =>
+      call(user, path + "/assessments/" + id, status, { grant: token });
+    assert.equal(
+      (
+        await eventually(
+          () => readDecision(b, second, grantB, bDecision.assessmentId),
+          (result) => result.status === "COMPLETED",
+        )
+      ).decision,
+      "APPROVE",
+    );
+
+    // Hold worker slots so one genuinely accepted assessment is still pending when reset fences it.
+    workerSlots = await feDb.connect();
+    await workerSlots.query("BEGIN");
+    await workerSlots.query(
+      "SELECT position FROM assessment_worker_slot FOR UPDATE",
+    );
+    const old = await submit(a, first, grantA, payload());
+    assert.equal(
+      (await readDecision(a, first, grantA, old.assessmentId)).status,
+      "RECEIVED",
+    );
+
+    const readyToReset = (generation) =>
+      eventually(
+        async () =>
+          (
+            await demoDb.query(
+              "SELECT next_attempt <= clock_timestamp()-interval '1 second' AS elapsed FROM demo_reset WHERE session_id=$1 AND generation=$2",
+              [createdA.sessionId, generation],
+            )
+          ).rows[0].elapsed,
+        (elapsed) => elapsed,
+      );
+    await readyToReset(1);
+
+    failActivation = true;
+    const reset = { resetId: randomUUID(), expectedGeneration: 1 };
+    const startReset = await call(a, first + "/reset", 202, {
+      method: "POST",
+      data: reset,
+    });
+    assert.equal(startReset.generation, 2);
+    await call(a, first + "/grant", 409, { method: "POST" });
+    await changeCart(a, first, grantA, 4, 409);
+    await eventually(
+      () => get(a, first),
+      (x) => x.state === "RESET_FAILED",
+    );
+    const snapshot = async () =>
+      (
+        await demoDb.query(
+          "SELECT ec_phase,fe_phase,attempts FROM demo_reset WHERE session_id=$1 AND id=$2",
+          [createdA.sessionId, reset.resetId],
+        )
+      ).rows[0];
+    assert.deepEqual(await snapshot(), {
+      ec_phase: 3,
+      fe_phase: 2,
+      attempts: 1,
+    });
+    assert.deepEqual(
+      await call(b, second + "/cart", 200, { grant: grantB }),
+      otherCart,
+    );
+    await request(
+      env.EC_ORIGIN,
+      ecService,
+      internal + createdA.sessionId + "/generations/1/cart",
+      409,
+    );
+    await request(
+      env.FE_ORIGIN,
+      feService,
+      internal +
+        createdA.sessionId +
+        "/generations/1/assessments/" +
+        old.assessmentId,
+      409,
+    );
+    await request(
+      env.FE_ORIGIN,
+      feService,
+      internal +
+        createdA.sessionId +
+        "/generations/2/assessments/" +
+        old.assessmentId,
+      409,
+    );
+
+    await stop();
+    const beforeRestart = requests.length;
+    failActivation = false;
+    await start();
+    const recovered = await eventually(
+      () => get(a, first),
+      (x) => x.state === "READY",
+    );
+    assert.equal(recovered.generation, 2);
+    assert.deepEqual(await snapshot(), {
+      ec_phase: 3,
+      fe_phase: 3,
+      attempts: 2,
+    });
+    assert.deepEqual(requests.slice(beforeRestart), [
+      internal + createdA.sessionId + "/reset/activate",
+    ]);
+    assert.equal(
+      (await call(a, first + "/reset", 200, { method: "POST", data: reset }))
+        .resetGeneration,
+      2,
+    );
+    await call(a, first + "/reset", 409, {
+      method: "POST",
+      data: { ...reset, expectedGeneration: 2 },
+    });
+    const fresh = await grant(a, first);
+    const emptyCart = await call(a, first + "/cart", 200, { grant: fresh });
+    assert.deepEqual(emptyCart.items, []);
+    const recreatedCatalog = await call(a, first + "/catalog", 200, {
+      grant: fresh,
+    });
+    assert.deepEqual(
+      catalogFacts(recreatedCatalog),
+      catalogFacts(firstCatalog),
+    );
+    assert.notEqual(
+      recreatedCatalog.items.find((item) => item.code === seedItem.code)?.id,
+      sku,
+    );
+    assert.equal(await storedCatalogSize(createdA.sessionId, 2), 8);
+    await readDecision(a, first, fresh, old.assessmentId, 404);
+    await call(a, first + "/cart", 403, { grant: grantA });
+
+    await workerSlots.query("ROLLBACK");
+    workerSlots.release();
+    workerSlots = undefined;
+    assert.deepEqual(
+      (
+        await feDb.query(
+          "SELECT state,attempts,fence FROM assessment_execution WHERE assessment_id=$1",
+          [old.assessmentId],
+        )
+      ).rows,
+      [{ state: "FINISHED", attempts: 0, fence: null }],
+    );
+    assert.equal(
+      (
+        await feDb.query(
+          "SELECT count(*)::int AS count FROM assessment_result WHERE assessment_id=$1",
+          [old.assessmentId],
+        )
+      ).rows[0].count,
+      0,
+    );
+    const next = await submit(a, first, fresh, payload());
+    assert.equal(
+      (
+        await eventually(
+          () => readDecision(a, first, fresh, next.assessmentId),
+          (result) => result.status === "COMPLETED",
+        )
+      ).demoGenerationId,
+      2,
+    );
+    assert.deepEqual(
+      (
+        await feDb.query(
+          "SELECT pending,running FROM assessment_tenant_load WHERE tenant_id=$1",
+          [env.DEMO_FRAUD_TENANT_ID],
+        )
+      ).rows,
+      [{ pending: 0, running: 0 }],
+    );
+
+    await call(a, first + "/role", 200, {
+      method: "PUT",
+      grant: fresh,
+      data: { role: "viewer" },
+    });
+    await call(a, first + "/cart", 403, { grant: fresh });
+    const viewer = await grant(a, first);
+    await call(a, first + "/cart", 200, { grant: viewer });
+    await changeCart(a, first, viewer, 5, 403);
+    await call(a, first + "/reset", 403, {
+      method: "POST",
+      data: { resetId: randomUUID(), expectedGeneration: 2 },
+    });
+    await call(a, first + "/role", 200, {
+      method: "PUT",
+      grant: viewer,
+      data: { role: "participant" },
+    });
+    await call(a, first + "/cart", 403, { grant: viewer });
+
+    await readyToReset(2);
+    failActivation = true;
+    const interrupted = { resetId: randomUUID(), expectedGeneration: 2 };
+    await call(a, first + "/reset", 202, { method: "POST", data: interrupted });
+    await eventually(
+      () => get(a, first),
+      (status) => status.state === "RESET_FAILED",
+    );
+
+    // Expiration wins during a reset, independently of the token lifetime.
+    await Promise.all([
+      demoDb.query(
+        "UPDATE demo_session SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+        [createdA.sessionId],
+      ),
+      ecDb.query(
+        "UPDATE demo_session_local SET expires_at=clock_timestamp()-interval '1 second' WHERE session_id=$1",
+        [createdA.sessionId],
+      ),
+      feDb.query(
+        "UPDATE demo_session_local SET expires_at=clock_timestamp()-interval '1 second' WHERE session_id=$1",
+        [createdA.sessionId],
+      ),
+    ]);
+    assert.equal((await get(a, first)).state, "EXPIRED");
+    await call(a, first + "/grant", 410, { method: "POST" });
+    await call(a, first + "/reset", 410, {
+      method: "POST",
+      data: interrupted,
+    });
+    await request(
+      env.EC_ORIGIN,
+      ecService,
+      internal + createdA.sessionId + "/generations/3/cart",
+      409,
+    );
+    await request(
+      env.FE_ORIGIN,
+      feService,
+      internal +
+        createdA.sessionId +
+        "/generations/3/assessments/" +
+        next.assessmentId,
+      409,
+    );
+    assert.deepEqual(
+      await call(b, second + "/cart", 200, { grant: grantB }),
+      otherCart,
+    );
+  },
+);

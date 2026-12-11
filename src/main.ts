@@ -1,0 +1,50 @@
+import { createDatabase, createPool } from "./database.js";
+import { createGrants, createIdentity } from "./identity.js";
+import { productClients, resetWorker } from "./products.js";
+import { createDemoServer } from "./server.js";
+
+function env(name: string) {
+  const value = process.env[name];
+  if (!value) throw new Error("Missing " + name);
+  return value;
+}
+
+if (process.env.NODE_ENV === "production")
+  throw new Error("The coordinator runs in local environments");
+const port = Number(process.env.DEMO_PORT ?? 53008);
+if (!Number.isInteger(port) || port < 1 || port > 65535)
+  throw new Error("Invalid demo port");
+const auth = createIdentity(
+  env("DEMO_OIDC_ISSUER"),
+  env("DEMO_OIDC_CLIENT_ID"),
+  env("DEMO_OIDC_CLIENT_SECRET"),
+);
+const grants = createGrants(
+  env("DEMO_GRANT_SECRET"),
+  env("DEMO_FRAUD_TENANT_ID"),
+  env("DEMO_INTEGRATION_ID"),
+);
+const configurations = (prefix: string) => ({
+  origin: env(prefix + "_ORIGIN"),
+  issuer: env(prefix + "_ISSUER"),
+  clientId: env(prefix + "_CLIENT_ID"),
+  secret: env(prefix + "_CLIENT_SECRET"),
+});
+const clients = productClients({
+  ecommerce: configurations("EC"),
+  fraudEngine: configurations("FE"),
+});
+const pool = createPool(env("DEMO_DATABASE_URL"));
+pool.on("error", () => console.warn("Demo coordinator database unavailable"));
+await pool.query("SELECT 1 FROM demo_session LIMIT 1");
+const db = createDatabase(pool);
+const server = createDemoServer(db, auth, grants, clients);
+const stop = resetWorker(db, clients);
+server.listen(port, "127.0.0.1");
+function shutdown() {
+  server.close(() => {
+    void stop().finally(() => pool.end());
+  });
+}
+process.once("SIGINT", shutdown);
+process.once("SIGTERM", shutdown);
