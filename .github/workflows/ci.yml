@@ -17,10 +17,10 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run check
       - run: npm test
-      - run: bash -n scripts/check-coordinated-demo.sh
+      - run: bash -n scripts/check-coordinated-demo.sh && bash -n scripts/check-showcase.sh
   coordinated-reset:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 18
     env:
       NEXT_TELEMETRY_DISABLED: "1"
     steps:
@@ -58,3 +58,5 @@ jobs:
           npm run build
       - name: Verify coordinated reset with PostgreSQL and Keycloak
         run: bash scripts/check-coordinated-demo.sh products/ecommerce products/fraud-engine
+      - name: Verify checkout, contention, redelivery and sales replay
+        run: bash scripts/check-showcase.sh products/ecommerce products/fraud-engine
