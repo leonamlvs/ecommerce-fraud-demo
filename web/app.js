@@ -1,0 +1,396 @@
+const messages = {
+  pt: {
+    skip: "Pular para o conteúdo",
+    language: "Idioma",
+    title: "Explore a demo",
+    description:
+      "Use uma sessão de teste para explorar a loja e verificar a idempotência do motor antifraude.",
+    login: "Entrar com conta sintética",
+    start: "Iniciar sessão",
+    resume: "Retomar sessão",
+    logout: "Sair",
+    session: "Sua sessão",
+    reset: "Restaurar dados de teste",
+    catalog: "Catálogo",
+    cart: "Carrinho",
+    scenario: "Idempotência da avaliação",
+    scenarioHelp:
+      "O cenário envia cinco solicitações iguais e repete a chave com um conteúdo diferente.",
+    run: "Executar cenário",
+    attempts: "Tentativas",
+    add: "Adicionar",
+    remove: "Remover",
+    empty: "Seu carrinho está vazio.",
+    passed: "Cenário aprovado",
+    failed: "Cenário falhou",
+    expired: "Prazo da execução encerrado",
+    loading: "Preparando a sessão…",
+    running: "Executando o cenário…",
+    authenticated: "Conta sintética autenticada.",
+    generation: "Geração",
+    expires: "Válida até",
+    ready: "Sessão pronta.",
+    working: "Atualizando…",
+    resetConfirm: "Restaurar o catálogo e esvaziar o carrinho desta sessão?",
+    signInAgain: "Sua autenticação venceu. Entre novamente para retomar.",
+    unavailable: "Serviço indisponível. Tente novamente.",
+    quota: "Limite de execuções atingido nesta sessão.",
+    oneRun: "Já existe uma execução ativa.",
+    noResponse: "Sem resposta",
+    accepted: "Recibos válidos",
+    distinct: "Avaliações distintas",
+  },
+  en: {
+    skip: "Skip to content",
+    language: "Language",
+    title: "Explore the demo",
+    description:
+      "Use a test session to browse the store and verify fraud assessment idempotency.",
+    login: "Sign in with a synthetic account",
+    start: "Start session",
+    resume: "Resume session",
+    logout: "Sign out",
+    session: "Your session",
+    reset: "Restore test data",
+    catalog: "Catalog",
+    cart: "Cart",
+    scenario: "Assessment idempotency",
+    scenarioHelp:
+      "The scenario submits five identical requests and reuses the key with a different payload.",
+    run: "Run scenario",
+    attempts: "Attempts",
+    add: "Add",
+    remove: "Remove",
+    empty: "Your cart is empty.",
+    passed: "Scenario passed",
+    failed: "Scenario failed",
+    expired: "Run deadline reached",
+    loading: "Preparing the session…",
+    running: "Running the scenario…",
+    authenticated: "Signed in with a synthetic account.",
+    generation: "Generation",
+    expires: "Expires at",
+    ready: "Session ready.",
+    working: "Updating…",
+    resetConfirm: "Restore this session’s catalog and empty its cart?",
+    signInAgain: "Your sign-in expired. Sign in again to resume.",
+    unavailable: "Service unavailable. Try again.",
+    quota: "This session has reached its run limit.",
+    oneRun: "A run is already active.",
+    noResponse: "No response",
+    accepted: "Valid receipts",
+    distinct: "Distinct assessments",
+  },
+};
+const $ = (selector) => document.querySelector(selector);
+const language = $("#language");
+language.value = localStorage.getItem("demo-language") === "en" ? "en" : "pt";
+const t = () => messages[language.value];
+let loggedIn = false;
+let session;
+let catalog = [];
+let cart = [];
+let lastRun;
+let runKey;
+let pendingReset;
+let busy = false;
+let status = "";
+let problem = "";
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const savedSession = () => sessionStorage.getItem("demo-session-id");
+const path = () => "/v1/sessions/" + session.sessionId;
+
+async function call(url, { method = "GET", data, key, grant } = {}) {
+  const headers = new Headers();
+  if (data !== undefined) headers.set("Content-Type", "application/json");
+  if (key) headers.set("Idempotency-Key", key);
+  if (grant) headers.set("X-Demo-Grant", grant);
+  const result = await fetch(url, {
+    method,
+    headers,
+    body: data === undefined ? undefined : JSON.stringify(data),
+    cache: "no-store",
+  });
+  if (result.status === 204) return;
+  const value = await result.json();
+  if (!result.ok)
+    throw Object.assign(new Error(value.code), { status: result.status });
+  return value;
+}
+
+async function grant() {
+  return (await call(path() + "/grant", { method: "POST" })).grant;
+}
+async function refresh() {
+  const key = await grant();
+  const [items, basket] = await Promise.all([
+    call(path() + "/catalog", { grant: key }),
+    call(path() + "/cart", { grant: key }),
+  ]);
+  catalog = items.items;
+  cart = basket.items;
+}
+
+function text(tag, value) {
+  const element = document.createElement(tag);
+  element.textContent = value;
+  return element;
+}
+const formatTime = (time) =>
+  new Intl.DateTimeFormat(document.documentElement.lang, {
+    hour: "numeric",
+    minute: "numeric",
+  }).format(new Date(time));
+const label = (item) => (language.value === "pt" ? item.name : item.nameEn);
+
+function render() {
+  document.documentElement.lang = language.value === "en" ? "en" : "pt-BR";
+  for (const el of document.querySelectorAll("[data-copy]"))
+    el.textContent = t()[el.dataset.copy];
+  $("#login").hidden = loggedIn;
+  $("#logout").hidden = !loggedIn;
+  $("#start").disabled = !loggedIn || busy || session?.state === "READY";
+  $("#start").textContent = savedSession() ? t().resume : t().start;
+  $("#workspace").hidden = !loggedIn || session?.state !== "READY";
+  $("#status").textContent = t()[status] ?? "";
+  $("#error").textContent = t()[problem] ?? "";
+  const canWrite = session?.role === "participant";
+  $("#run").disabled = busy || !canWrite;
+  $("#reset").disabled = busy || !canWrite;
+  if (session?.state !== "READY") return;
+
+  $("#generation").textContent =
+    t().generation +
+    " " +
+    session.generation +
+    " · " +
+    t().expires +
+    " " +
+    formatTime(session.expiresAt);
+  const money = new Intl.NumberFormat(document.documentElement.lang, {
+    style: "currency",
+    currency: "BRL",
+  });
+  $("#catalog").replaceChildren(
+    ...catalog.map((item) => {
+      const row = text("li", "");
+      const button = text("button", t().add);
+      button.type = "button";
+      button.disabled =
+        busy ||
+        !canWrite ||
+        item.available <=
+          (cart.find((line) => line.id === item.id)?.quantity ?? 0);
+      button.setAttribute("aria-label", t().add + " " + label(item));
+      button.addEventListener("click", () =>
+        updateItem(
+          item,
+          (cart.find((line) => line.id === item.id)?.quantity ?? 0) + 1,
+        ),
+      );
+      row.append(
+        text("span", label(item) + " · " + money.format(item.unitMinor / 100)),
+        button,
+      );
+      return row;
+    }),
+  );
+  $("#cart").replaceChildren(
+    ...(cart.length
+      ? cart.map((item) => {
+          const row = text("li", item.quantity + " × " + label(item) + " ");
+          const button = text("button", t().remove);
+          button.type = "button";
+          button.disabled = busy || !canWrite;
+          button.setAttribute("aria-label", t().remove + " " + label(item));
+          button.addEventListener("click", () => updateItem(item, 0));
+          row.append(button);
+          return row;
+        })
+      : [text("li", t().empty)]),
+  );
+  $("#observations").setAttribute("aria-label", t().attempts);
+  const metrics = lastRun?.result?.metrics;
+  const outcome =
+    { PASSED: t().passed, FAILED: t().failed, EXPIRED: t().expired }[
+      lastRun?.status
+    ] ?? "";
+  $("#run-result").textContent = metrics
+    ? outcome +
+      " · " +
+      t().accepted +
+      " " +
+      metrics.matchingReceipts +
+      " · " +
+      t().distinct +
+      " " +
+      metrics.distinctAssessments
+    : outcome;
+  $("#observations").replaceChildren(
+    ...(lastRun?.result?.timeline ?? []).map((event) =>
+      text(
+        "li",
+        (event.httpStatus ?? t().noResponse) + " · " + event.durationMs + " ms",
+      ),
+    ),
+  );
+}
+
+function handle(error) {
+  if (error.status === 401) {
+    loggedIn = false;
+    session = undefined;
+    status = "";
+    problem = "signInAgain";
+  } else {
+    status = "";
+    problem =
+      { RUN_QUOTA_EXCEEDED: "quota", RUN_IN_PROGRESS: "oneRun" }[
+        error.message
+      ] ?? "unavailable";
+  }
+}
+
+async function perform(action, progress) {
+  if (busy) return;
+  const focused = document.activeElement;
+  busy = true;
+  problem = "";
+  status = progress;
+  render();
+  try {
+    await action();
+    status = "ready";
+  } catch (error) {
+    handle(error);
+  } finally {
+    busy = false;
+    render();
+    if (focused?.id === "start" && session?.state === "READY")
+      $("#session-label").focus();
+  }
+}
+
+async function waitReady(value, reset) {
+  const limit = Date.now() + 25_000;
+  while (value.state !== "READY") {
+    if (Date.now() >= limit || value.state === "EXPIRED")
+      throw new Error("SESSION_UNAVAILABLE");
+    if (reset && value.state === "RESET_FAILED") {
+      await call("/v1/sessions/" + value.sessionId + "/reset", {
+        method: "POST",
+        data: reset,
+      });
+    }
+    await pause(300);
+    value = await call("/v1/sessions/" + value.sessionId);
+  }
+  return value;
+}
+async function open() {
+  const id = savedSession();
+  let found;
+  if (id) {
+    try {
+      found = await call("/v1/sessions/" + id);
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
+  }
+  if (found?.state === "EXPIRED") found = undefined;
+  const key = sessionStorage.getItem("demo-create-key") ?? crypto.randomUUID();
+  if (!found) {
+    pendingReset = undefined;
+    runKey = undefined;
+    lastRun = undefined;
+    if (id) sessionStorage.removeItem("demo-create-key");
+    const createKey = id ? crypto.randomUUID() : key;
+    sessionStorage.setItem("demo-create-key", createKey);
+    found = await call("/v1/sessions", { method: "POST", key: createKey });
+  }
+  sessionStorage.setItem("demo-session-id", found.sessionId);
+  session = await waitReady(found, pendingReset);
+  pendingReset = undefined;
+  await refresh();
+}
+function updateItem(item, quantity) {
+  void perform(async () => {
+    const result = await call(path() + "/cart/items/" + item.id, {
+      method: "PUT",
+      grant: await grant(),
+      data: { quantity },
+    });
+    cart = result.items;
+  }, "working");
+}
+
+language.addEventListener("change", () => {
+  localStorage.setItem("demo-language", language.value);
+  render();
+});
+$("#start").addEventListener("click", () => void perform(open, "loading"));
+$("#reset").addEventListener("click", () => {
+  if (!window.confirm(t().resetConfirm)) return;
+  void perform(async () => {
+    pendingReset ??= {
+      resetId: crypto.randomUUID(),
+      expectedGeneration: session.generation,
+    };
+    const initiate = () =>
+      call(path() + "/reset", { method: "POST", data: pendingReset });
+    session = await initiate().catch(async (error) => {
+      if (error.message !== "RESET_RATE_LIMIT") throw error;
+      await pause(1050);
+      return initiate();
+    });
+    session = await waitReady(session, pendingReset);
+    pendingReset = undefined;
+    runKey = undefined;
+    lastRun = undefined;
+    await refresh();
+  }, "loading");
+});
+$("#run").addEventListener(
+  "click",
+  () =>
+    void perform(async () => {
+      runKey ??= crypto.randomUUID();
+      const access = await grant();
+      lastRun = await call(path() + "/runs", {
+        method: "POST",
+        key: runKey,
+        grant: access,
+        data: { scenarioId: "D05_ASSESSMENT" },
+      });
+      while (lastRun.status === "RUNNING") {
+        await pause(300);
+        lastRun = await call(path() + "/runs/" + lastRun.runId, {
+          grant: access,
+        });
+      }
+      runKey = undefined;
+    }, "running"),
+);
+$("#logout").addEventListener("click", async () => {
+  try {
+    await call("/oidc/logout", { method: "POST" });
+    loggedIn = false;
+    session = undefined;
+    lastRun = undefined;
+    runKey = undefined;
+    pendingReset = undefined;
+    problem = "";
+    status = "";
+  } catch (error) {
+    handle(error);
+  }
+  render();
+});
+render();
+try {
+  loggedIn = (await call("/oidc/session")).authenticated;
+  if (loggedIn) status = "authenticated";
+} catch (error) {
+  handle(error);
+}
+render();

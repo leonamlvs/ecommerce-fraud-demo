@@ -89,3 +89,5 @@ for origin in "$EC_ORIGIN" "$FE_ORIGIN"; do
   curl -fsS --retry 12 --retry-connrefused --retry-delay 1 "$origin/health/ready" >/dev/null
 done
 (cd "$demo" && node --test test/coordinated.integration.mjs)
+
+(cd "$demo" && node --test test/browser.integration.mjs)
