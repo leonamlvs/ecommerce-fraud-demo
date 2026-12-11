@@ -11,7 +11,7 @@
   "scripts": {
     "build": "tsc",
     "db:migrate": "node dist/migrate.js",
-    "check": "tsc --noEmit && prettier --check src web test scripts package.json tsconfig.json .github",
+    "check": "tsc --noEmit && prettier --check src web test scripts package.json tsconfig.json .github infra compose.observability.yaml",
     "test": "npm run build && node --test test/*.test.mjs",
     "start": "node dist/main.js",
     "start:browser": "DEMO_PORT=9877 node dist/main.js"

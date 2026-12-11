@@ -17,7 +17,7 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run check
       - run: npm test
-      - run: bash -n scripts/check-coordinated-demo.sh && bash -n scripts/check-showcase.sh
+      - run: bash -n scripts/check-coordinated-demo.sh && bash -n scripts/check-showcase.sh && bash -n scripts/check-observability.sh
   coordinated-reset:
     runs-on: ubuntu-latest
     timeout-minutes: 18
@@ -28,13 +28,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: leonamlvs/ecommerce
-          ref: d178c12326eacf925245a0b49fd12c0e6d9bcee0
+          ref: 693591f33481ed7539277b816b665649f32095b8
           path: products/ecommerce
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: leonamlvs/fraud-engine
-          ref: 2724292ad7d7eeb77d05845319d0af84180aec0c
+          ref: d9adc405476fe59c1f5685c747e2b9637f187350
           path: products/fraud-engine
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -60,3 +60,5 @@ jobs:
         run: bash scripts/check-coordinated-demo.sh products/ecommerce products/fraud-engine
       - name: Verify checkout, contention, redelivery and sales replay
         run: bash scripts/check-showcase.sh products/ecommerce products/fraud-engine
+      - name: Verify checkout traces, private dashboards and isolated restoration
+        run: bash scripts/check-observability.sh products/ecommerce products/fraud-engine
