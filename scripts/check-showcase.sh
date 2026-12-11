@@ -46,6 +46,11 @@ case "$group" in
   commerce) commerce ;;
   redelivery) redelivery ;;
   replay) replay ;;
-  all) journey && commerce && redelivery && replay ;;
+  all)
+    journey
+    commerce
+    redelivery
+    replay
+    ;;
   *) echo 'Expected journey, commerce, redelivery, replay, or all' >&2; exit 2 ;;
 esac
