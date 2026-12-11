@@ -1,0 +1,16 @@
+apiVersion: 1
+
+datasources:
+  - name: Local checkout metrics
+    uid: checkout-metrics
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+  - name: Local checkout traces
+    uid: checkout-traces
+    type: jaeger
+    access: proxy
+    url: http://jaeger:16686
+    editable: false
