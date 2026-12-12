@@ -1,4 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { isIP, isIPv4 } from "node:net";
 import { type Session } from "./database.js";
 import { loopback, object, Problem, uuid } from "./protocol.js";
 
@@ -88,6 +89,13 @@ export function createGrants(
   const sign = (payload: string) =>
     createHmac("sha256", key).update(payload).digest();
   return {
+    admissionPeer(address: string | undefined) {
+      if (!address || !isIP(address))
+        throw new Problem(503, "PEER_UNAVAILABLE");
+      const v4 = address.startsWith("::ffff:") && address.slice(7);
+      const peer = v4 && isIPv4(v4) ? v4 : address;
+      return sign("demo-session-admission\0" + peer).toString("hex");
+    },
     issue(session: Session) {
       const expires = Math.min(
         Math.floor(session.expires_at.getTime() / 1000),

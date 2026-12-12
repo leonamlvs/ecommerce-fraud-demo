@@ -95,6 +95,14 @@ test(
     ).toBeVisible();
     await expect(page.locator("#cart")).toHaveText("Your cart is empty.");
     await expect(page.locator("#run-result")).toBeEmpty();
+    page.once("dialog", (dialog) => dialog.accept());
+    await page.getByRole("button", { name: "Restore test data" }).click();
+    await expect(page.getByRole("alert")).toHaveText(
+      "Wait one minute between reset requests.",
+    );
+    await expect(
+      page.getByText("Generation 2", { exact: false }),
+    ).toBeVisible();
     await page.getByRole("button", { name: "Sign out" }).click();
     await expect(
       page.getByRole("link", { name: "Sign in with a synthetic account" }),
