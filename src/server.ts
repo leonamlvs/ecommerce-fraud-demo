@@ -15,6 +15,7 @@ import {
 } from "./playground.js";
 
 const prefix = "/v1/sessions";
+const expiresHeader = "X-Demo-Session-Expires-At";
 function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, {
     "Content-Type": "application/json",
@@ -162,8 +163,9 @@ export function createDemoServer(
             input.scenarioId !== assessmentRetry
           )
             throw invalid();
-          const { run, created } = await db.startRun(session, key);
-          if (!created)
+          const started = await db.startRun(session, key);
+          const { run } = started;
+          if (!started.created)
             return json(
               res,
               run.status === "RUNNING" ? 202 : 200,
@@ -183,11 +185,9 @@ export function createDemoServer(
               );
             },
           );
-          return json(
-            res,
-            201,
-            runView(await db.finishRun(session, run.id, passed, result)),
-          );
+          const finished = await db.finishRun(session, run.id, passed, result);
+          res.setHeader(expiresHeader, started.deadline.toISOString());
+          return json(res, 201, runView(finished));
         }
         if (tail === "role" && method === "PUT") {
           const input = await body(req);
@@ -237,7 +237,15 @@ export function createDemoServer(
           await response.body?.cancel();
           throw new Problem(503, "PRODUCT_UNAVAILABLE");
         }
-        return json(res, response.status, await response.json());
+        const value: unknown = await response.json();
+        if (
+          response.ok &&
+          (target.write || tail === "catalog" || tail === "cart")
+        ) {
+          const deadline = await db.recordActivity(session);
+          if (deadline) res.setHeader(expiresHeader, deadline.toISOString());
+        }
+        return json(res, response.status, value);
       })().catch((error: unknown) => {
         if (res.destroyed || res.headersSent) return;
         const problem =

@@ -98,7 +98,7 @@ export function createGrants(
     },
     issue(session: Session) {
       const expires = Math.min(
-        Math.floor(session.expires_at.getTime() / 1000),
+        Math.floor(session.deadline_at.getTime() / 1000),
         Math.floor(Date.now() / 1000) + 60,
       );
       const payload = Buffer.from(

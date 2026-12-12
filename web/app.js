@@ -24,6 +24,7 @@ const messages = {
     passed: "Cenário aprovado",
     failed: "Cenário falhou",
     expired: "Prazo da execução encerrado",
+    sessionExpired: "A sessão expirou. Abra uma nova sessão para continuar.",
     loading: "Preparando a sessão…",
     running: "Executando o cenário…",
     authenticated: "Conta sintética autenticada.",
@@ -71,6 +72,7 @@ const messages = {
     passed: "Scenario passed",
     failed: "Scenario failed",
     expired: "Run deadline reached",
+    sessionExpired: "The session expired. Open a new session to continue.",
     loading: "Preparing the session…",
     running: "Running the scenario…",
     authenticated: "Signed in with a synthetic account.",
@@ -126,6 +128,9 @@ async function call(url, { method = "GET", data, key, grant } = {}) {
   const value = await result.json();
   if (!result.ok)
     throw Object.assign(new Error(value.code), { status: result.status });
+  const expiry = result.headers.get("X-Demo-Session-Expires-At");
+  if (expiry && session && expiry > session.expiresAt)
+    session.expiresAt = expiry;
   return value;
 }
 
@@ -253,6 +258,12 @@ function handle(error) {
     session = undefined;
     status = "";
     problem = "signInAgain";
+  } else if (error.message === "SESSION_EXPIRED") {
+    session = undefined;
+    sessionStorage.removeItem("demo-session-id");
+    sessionStorage.removeItem("demo-create-key");
+    status = "";
+    problem = "sessionExpired";
   } else {
     status = "";
     problem =
@@ -291,8 +302,8 @@ async function perform(action, progress) {
 async function waitReady(value, reset) {
   const limit = Date.now() + 25_000;
   while (value.state !== "READY") {
-    if (Date.now() >= limit || value.state === "EXPIRED")
-      throw new Error("SESSION_UNAVAILABLE");
+    if (value.state === "EXPIRED") throw new Error("SESSION_EXPIRED");
+    if (Date.now() >= limit) throw new Error("SESSION_UNAVAILABLE");
     if (reset && value.state === "RESET_FAILED") {
       await call("/v1/sessions/" + value.sessionId + "/reset", {
         method: "POST",

@@ -4,10 +4,11 @@ import { once } from "node:events";
 import { setTimeout as pause } from "node:timers/promises";
 import { test } from "node:test";
 import { chromium, expect } from "@playwright/test";
+import { createPool } from "../dist/database.js";
 
 const origin = "http://127.0.0.1:9877";
 test(
-  "the local browser journey opens a scoped cart and runs and resets the Playground",
+  "the local browser journey runs and resets the Playground and replaces an expired session",
   { timeout: 60_000 },
   async (t) => {
     const child = spawn(process.execPath, ["dist/main.js"], {
@@ -103,6 +104,37 @@ test(
     await expect(
       page.getByText("Generation 2", { exact: false }),
     ).toBeVisible();
+    const sessionId = await page.evaluate(() =>
+      sessionStorage.getItem("demo-session-id"),
+    );
+    const pool = createPool(process.env.DEMO_DATABASE_URL);
+    try {
+      const expired = await pool.query(
+        `UPDATE demo_session SET idle_expires_at = clock_timestamp() - interval '1 second'
+        WHERE id = $1 AND expires_at > clock_timestamp()`,
+        [sessionId],
+      );
+      assert.equal(expired.rowCount, 1);
+      await pool.query(
+        `UPDATE demo_session_admission SET admitted_at = clock_timestamp() - interval '30 minutes'
+        WHERE session_id = $1`,
+        [sessionId],
+      );
+    } finally {
+      await pool.end();
+    }
+    await page.getByRole("button", { name: "Run scenario" }).click();
+    await expect(page.getByRole("alert")).toHaveText(
+      "The session expired. Open a new session to continue.",
+    );
+    await page.getByRole("button", { name: "Start session" }).click();
+    await expect(
+      page.getByText("Generation 1", { exact: false }),
+    ).toBeVisible();
+    assert.notEqual(
+      await page.evaluate(() => sessionStorage.getItem("demo-session-id")),
+      sessionId,
+    );
     await page.getByRole("button", { name: "Sign out" }).click();
     await expect(
       page.getByRole("link", { name: "Sign in with a synthetic account" }),

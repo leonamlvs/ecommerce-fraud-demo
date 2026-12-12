@@ -40,7 +40,13 @@ export async function migrate(pool: Pool) {
         UNIQUE(owner, create_key)
       );
       CREATE INDEX IF NOT EXISTS demo_sessions_by_owner ON demo_session (owner, expires_at);
-      CREATE INDEX IF NOT EXISTS demo_live_sessions ON demo_session (expires_at) WHERE state <> 'EXPIRED';
+      ALTER TABLE demo_session ADD COLUMN IF NOT EXISTS idle_expires_at timestamptz;
+      UPDATE demo_session SET idle_expires_at = least(expires_at, statement_timestamp() + interval '30 minutes')
+        WHERE idle_expires_at IS NULL;
+      ALTER TABLE demo_session ALTER COLUMN idle_expires_at SET NOT NULL;
+      CREATE INDEX IF NOT EXISTS demo_session_deadlines
+        ON demo_session (least(expires_at, idle_expires_at)) WHERE state <> 'EXPIRED';
+      DROP INDEX IF EXISTS demo_live_sessions;
       CREATE TABLE IF NOT EXISTS demo_session_admission (
         session_id uuid PRIMARY KEY REFERENCES demo_session(id) ON DELETE CASCADE,
         peer text NOT NULL CHECK (peer ~ '^[0-9a-f]{64}$'),
@@ -98,7 +104,7 @@ type Session = {
   state: State;
   role: Role;
   membership_version: number;
-  expires_at: Date;
+  deadline_at: Date;
   expired: boolean;
 };
 type Operation = {
@@ -134,7 +140,11 @@ export function runView(run: Run) {
   };
 }
 
-const selection = "*, expires_at <= clock_timestamp() AS expired";
+const deadline = (prefix = "") =>
+  `least(${prefix}expires_at, ${prefix}idle_expires_at)`;
+const selection = `*, ${deadline()} AS deadline_at, ${deadline()} <= clock_timestamp() AS expired`;
+const renewIdle = `idle_expires_at = least(expires_at,
+  greatest(idle_expires_at, clock_timestamp() + interval '30 minutes'))`;
 const inProgress = "('PROVISIONING','RESETTING','RESET_FAILED')";
 
 function required<T>(row: T | undefined): T {
@@ -160,7 +170,7 @@ export function view(session: Session) {
     generation: session.generation,
     role: session.role,
     state: session.expired ? "EXPIRED" : session.state,
-    expiresAt: session.expires_at.toISOString(),
+    expiresAt: session.deadline_at.toISOString(),
   };
 }
 
@@ -188,7 +198,11 @@ export function createDatabase(pool: Pool) {
     return required(
       (
         await client.query<Session>(
-          `SELECT ${selection} FROM demo_session WHERE owner = $1 AND id = $2 ${lock ? "FOR UPDATE" : ""}`,
+          lock
+            ? `WITH locked AS MATERIALIZED (
+                SELECT * FROM demo_session WHERE owner = $1 AND id = $2 FOR UPDATE
+              ) SELECT ${selection} FROM locked`
+            : `SELECT ${selection} FROM demo_session WHERE owner = $1 AND id = $2`,
           [subject, sessionId],
         )
       ).rows[0],
@@ -221,6 +235,26 @@ export function createDatabase(pool: Pool) {
   return {
     read: (subject: string, sessionId: string) =>
       owned(pool, subject, sessionId),
+    recordActivity(session: Session) {
+      return transaction(async (client) => {
+        const current = await owned(client, session.owner, session.id, true);
+        if (
+          current.expired ||
+          current.state !== "READY" ||
+          current.generation !== session.generation ||
+          current.membership_version !== session.membership_version
+        )
+          return;
+        const {
+          rows: [updated],
+        } = await client.query<Session>(
+          `UPDATE demo_session SET ${renewIdle}
+          WHERE id = $1 AND ${deadline()} > clock_timestamp() RETURNING ${selection}`,
+          [session.id],
+        );
+        return updated?.deadline_at;
+      });
+    },
     create(subject: string, key: string, peer: string) {
       return transaction(async (client) => {
         await client.query(
@@ -243,7 +277,7 @@ export function createDatabase(pool: Pool) {
             await client.query<{ owner_full: boolean; global_full: boolean }>(
               `SELECT count(*) FILTER (WHERE owner = $1) >= 4 AS owner_full,
               count(*) >= 10 AS global_full FROM demo_session
-              WHERE state <> 'EXPIRED' AND expires_at > statement_timestamp()`,
+              WHERE state <> 'EXPIRED' AND ${deadline()} > statement_timestamp()`,
               [subject],
             )
           ).rows[0],
@@ -266,8 +300,10 @@ export function createDatabase(pool: Pool) {
         const session = required(
           (
             await client.query<Session>(
-              `INSERT INTO demo_session (id,owner,create_key,generation,state,expires_at)
-           VALUES ($1,$2,$3,1,'PROVISIONING',date_trunc('milliseconds', clock_timestamp()) + interval '1 hour')
+              `INSERT INTO demo_session (id,owner,create_key,generation,state,expires_at,idle_expires_at)
+           VALUES ($1,$2,$3,1,'PROVISIONING',
+             date_trunc('milliseconds', statement_timestamp()) + interval '2 hours',
+             date_trunc('milliseconds', statement_timestamp()) + interval '30 minutes')
            RETURNING ${selection}`,
               [id, subject, key],
             )
@@ -325,15 +361,15 @@ export function createDatabase(pool: Pool) {
         if (recentReset)
           throw new Problem(429, "RESET_RATE_LIMIT", recentReset.retry_after);
         const generation = expectedGeneration + 1;
-        const updated = required(
-          (
-            await client.query<Session>(
-              `UPDATE demo_session SET generation = $2, state = 'RESETTING',
-            membership_version = membership_version + 1 WHERE id = $1 RETURNING ${selection}`,
-              [sessionId, generation],
-            )
-          ).rows[0],
+        const {
+          rows: [updated],
+        } = await client.query<Session>(
+          `UPDATE demo_session SET generation = $2, state = 'RESETTING',
+            membership_version = membership_version + 1, ${renewIdle}
+            WHERE id = $1 AND ${deadline()} > clock_timestamp() RETURNING ${selection}`,
+          [sessionId, generation],
         );
+        if (!updated) throw new Problem(410, "SESSION_EXPIRED");
         await newOperation(client, sessionId, resetId, generation);
         await client.query(
           "UPDATE demo_run SET status = 'EXPIRED' WHERE session_id = $1 AND status = 'RUNNING'",
@@ -356,15 +392,16 @@ export function createDatabase(pool: Pool) {
           session.membership_version !== version
         )
           throw new Problem(403, "GRANT_REVOKED");
-        return required(
-          (
-            await client.query<Session>(
-              `UPDATE demo_session SET role = $2, membership_version = membership_version + 1
-           WHERE id = $1 RETURNING ${selection}`,
-              [sessionId, role],
-            )
-          ).rows[0],
+        const {
+          rows: [updated],
+        } = await client.query<Session>(
+          `UPDATE demo_session SET role = $2,
+            membership_version = membership_version + 1, ${renewIdle}
+            WHERE id = $1 AND ${deadline()} > clock_timestamp() RETURNING ${selection}`,
+          [sessionId, role],
         );
+        if (!updated) throw new Problem(410, "SESSION_EXPIRED");
+        return updated;
       });
     },
     startRun(session: Session, key: string) {
@@ -389,7 +426,7 @@ export function createDatabase(pool: Pool) {
             [session.id, session.generation, key],
           )
         ).rows[0];
-        if (prior) return { run: prior, created: false };
+        if (prior) return { run: prior, created: false as const };
         const limits = (
           await client.query<{ active: boolean; full: boolean }>(
             `SELECT count(*) >= 20 AS full,
@@ -402,6 +439,14 @@ export function createDatabase(pool: Pool) {
             429,
             limits.full ? "RUN_QUOTA_EXCEEDED" : "RUN_IN_PROGRESS",
           );
+        const {
+          rows: [updated],
+        } = await client.query<Session>(
+          `UPDATE demo_session SET ${renewIdle}
+            WHERE id = $1 AND ${deadline()} > clock_timestamp() RETURNING ${selection}`,
+          [session.id],
+        );
+        if (!updated) throw new Problem(410, "SESSION_EXPIRED");
         const run = required(
           (
             await client.query<Run>(
@@ -413,12 +458,12 @@ export function createDatabase(pool: Pool) {
                 session.generation,
                 key,
                 assessmentRetry,
-                session.expires_at,
+                updated.deadline_at,
               ],
             )
           ).rows[0],
         );
-        return { run, created: true };
+        return { run, created: true as const, deadline: updated.deadline_at };
       });
     },
     async readRun(session: Session, runId: string) {
@@ -473,7 +518,7 @@ export function createDatabase(pool: Pool) {
         WITH candidate AS (
           SELECT r.session_id,r.id,s.expires_at FROM demo_reset r
           JOIN demo_session s ON s.id = r.session_id AND s.generation = r.generation
-          WHERE s.state IN ${inProgress} AND s.expires_at > clock_timestamp()
+          WHERE s.state IN ${inProgress} AND ${deadline("s.")} > clock_timestamp()
             AND r.next_attempt <= clock_timestamp() AND r.attempts < 5
             AND (r.lease_until IS NULL OR r.lease_until <= clock_timestamp())
           ORDER BY r.next_attempt, r.session_id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
@@ -495,7 +540,7 @@ export function createDatabase(pool: Pool) {
         FROM demo_session s WHERE r.session_id = $1 AND r.id = $2 AND r.lease = $3
           AND r.lease_until > clock_timestamp() AND r.${field} = $4 - 1
           AND s.id = r.session_id AND s.generation = r.generation
-          AND s.expires_at > clock_timestamp() AND s.state IN ${inProgress}
+          AND ${deadline("s.")} > clock_timestamp() AND s.state IN ${inProgress}
       `,
         [claim.session_id, claim.id, claim.lease, phase],
       );
@@ -533,7 +578,7 @@ export function createDatabase(pool: Pool) {
         );
         if (rowCount !== 1) return;
         await client.query(
-          "UPDATE demo_session SET state = $2 WHERE id = $1 AND expires_at > clock_timestamp()",
+          `UPDATE demo_session SET state = $2 WHERE id = $1 AND ${deadline()} > clock_timestamp()`,
           [claim.session_id, completed ? "READY" : "RESET_FAILED"],
         );
       });
@@ -548,16 +593,20 @@ export function createDatabase(pool: Pool) {
           DELETE FROM demo_session_admission AS admission USING expired_admissions
           WHERE admission.session_id = expired_admissions.session_id
         ), expired_sessions AS (
-          SELECT id FROM demo_session WHERE state <> 'EXPIRED' AND expires_at <= clock_timestamp()
-          ORDER BY expires_at, id LIMIT 16 FOR UPDATE SKIP LOCKED
+          SELECT id FROM demo_session WHERE state <> 'EXPIRED' AND ${deadline()} <= statement_timestamp()
+          ORDER BY ${deadline()}, id LIMIT 16 FOR UPDATE SKIP LOCKED
+        ), revoked AS (
+          UPDATE demo_session SET state = 'EXPIRED', membership_version = membership_version + 1
+          FROM expired_sessions WHERE demo_session.id = expired_sessions.id
+          RETURNING demo_session.id
         )
-        UPDATE demo_session SET state = 'EXPIRED', membership_version = membership_version + 1
-        FROM expired_sessions WHERE demo_session.id = expired_sessions.id
+        UPDATE demo_run SET status = 'EXPIRED'
+        FROM revoked WHERE demo_run.session_id = revoked.id AND demo_run.status = 'RUNNING'
       `);
       await pool.query(`
         UPDATE demo_session s SET state = 'RESET_FAILED'
         FROM demo_reset r WHERE r.session_id = s.id AND r.generation = s.generation
-          AND s.state IN ('PROVISIONING', 'RESETTING') AND s.expires_at > clock_timestamp()
+          AND s.state IN ('PROVISIONING', 'RESETTING') AND ${deadline("s.")} > clock_timestamp()
           AND r.attempts = 5 AND r.lease_until <= clock_timestamp()
       `);
     },
