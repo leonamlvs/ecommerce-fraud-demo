@@ -36,6 +36,12 @@ const messages = {
     unavailable: "Serviço indisponível. Tente novamente.",
     quota: "Limite de execuções atingido nesta sessão.",
     oneRun: "Já existe uma execução ativa.",
+    sessionLimit: "Esta conta atingiu seu limite de sessões ativas.",
+    sessionCapacity: "Todas as vagas de sessão estão ocupadas.",
+    sessionRate:
+      "Limite de novas sessões atingido. Tente novamente mais tarde.",
+    resetRate: "Aguarde um minuto entre solicitações de restauração.",
+    resetQuota: "Esta sessão atingiu o limite de três restaurações.",
     noResponse: "Sem resposta",
     accepted: "Recibos válidos",
     distinct: "Avaliações distintas",
@@ -77,6 +83,11 @@ const messages = {
     unavailable: "Service unavailable. Try again.",
     quota: "This session has reached its run limit.",
     oneRun: "A run is already active.",
+    sessionLimit: "This account has reached its active session limit.",
+    sessionCapacity: "All session slots are occupied.",
+    sessionRate: "New session limit reached. Try again later.",
+    resetRate: "Wait one minute between reset requests.",
+    resetQuota: "This session has reached its three-reset limit.",
     noResponse: "No response",
     accepted: "Valid receipts",
     distinct: "Distinct assessments",
@@ -245,9 +256,15 @@ function handle(error) {
   } else {
     status = "";
     problem =
-      { RUN_QUOTA_EXCEEDED: "quota", RUN_IN_PROGRESS: "oneRun" }[
-        error.message
-      ] ?? "unavailable";
+      {
+        RUN_QUOTA_EXCEEDED: "quota",
+        RUN_IN_PROGRESS: "oneRun",
+        SESSION_LIMIT: "sessionLimit",
+        SESSION_CAPACITY: "sessionCapacity",
+        SESSION_RATE_LIMIT: "sessionRate",
+        RESET_RATE_LIMIT: "resetRate",
+        RESET_QUOTA_EXCEEDED: "resetQuota",
+      }[error.message] ?? "unavailable";
   }
 }
 
@@ -336,12 +353,9 @@ $("#reset").addEventListener("click", () => {
       resetId: crypto.randomUUID(),
       expectedGeneration: session.generation,
     };
-    const initiate = () =>
-      call(path() + "/reset", { method: "POST", data: pendingReset });
-    session = await initiate().catch(async (error) => {
-      if (error.message !== "RESET_RATE_LIMIT") throw error;
-      await pause(1050);
-      return initiate();
+    session = await call(path() + "/reset", {
+      method: "POST",
+      data: pendingReset,
     });
     session = await waitReady(session, pendingReset);
     pendingReset = undefined;

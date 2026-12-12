@@ -101,7 +101,11 @@ export function createDemoServer(
         if (url.pathname === prefix && method === "POST") {
           const key = header(req, "idempotency-key") ?? "";
           if (!uuid.test(key)) throw invalid();
-          const session = await db.create(subject, key);
+          const session = await db.create(
+            subject,
+            key,
+            grants.admissionPeer(req.socket.remoteAddress),
+          );
           return json(
             res,
             session.state === "READY" ? 200 : 202,
@@ -241,6 +245,8 @@ export function createDemoServer(
             ? error
             : new Problem(503, "DEMO_UNAVAILABLE");
         if (problem.status === 401) res.setHeader("WWW-Authenticate", "Bearer");
+        if (problem.retryAfter !== undefined)
+          res.setHeader("Retry-After", String(problem.retryAfter));
         json(res, problem.status, { code: problem.code });
       });
     },

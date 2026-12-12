@@ -42,7 +42,9 @@ const clients = productClients({
 });
 const pool = createPool(env("DEMO_DATABASE_URL"));
 pool.on("error", () => console.warn("Demo coordinator database unavailable"));
-await pool.query("SELECT 'demo_session'::regclass, 'demo_run'::regclass");
+await pool.query(
+  "SELECT 'demo_session'::regclass, 'demo_run'::regclass, 'demo_session_admission'::regclass",
+);
 const db = createDatabase(pool);
 const server = createDemoServer(db, auth, grants, clients, browser);
 const stop = resetWorker(db, clients);
