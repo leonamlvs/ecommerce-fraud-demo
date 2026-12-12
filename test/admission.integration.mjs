@@ -12,7 +12,10 @@ import { createDemoServer } from "../dist/server.js";
 const local = process.env.DEMO_DATABASE_URL;
 const owner = () => randomBytes(32).toString("hex");
 
-async function fixture(t) {
+async function fixture(
+  t,
+  forward = () => assert.fail("Unexpected product call"),
+) {
   const base = createPool(local);
   const schema = "admission_" + randomUUID().replaceAll("-", "");
   await base.query("CREATE SCHEMA " + schema);
@@ -41,11 +44,7 @@ async function fixture(t) {
     if (!subject) throw new Problem(401, "AUTHENTICATION_REQUIRED");
     return subject;
   };
-  const clients = {
-    forward() {
-      assert.fail("Admission should never call a product");
-    },
-  };
+  const clients = { forward };
   const databases = [createDatabase(first), createDatabase(second)];
   for (const db of databases) {
     const server = createDemoServer(db, auth, grants, clients);
@@ -56,12 +55,22 @@ async function fixture(t) {
 
   function send(
     path,
-    { subject, key, data, ip = "127.0.0.2", replica = 0, spoof } = {},
+    {
+      subject,
+      key,
+      data,
+      ip = "127.0.0.2",
+      replica = 0,
+      spoof,
+      method = "POST",
+      grant,
+    } = {},
   ) {
     return new Promise((resolve, reject) => {
       const headers = { Connection: "close" };
       if (subject) headers.Authorization = "Bearer " + subject;
       if (key) headers["Idempotency-Key"] = key;
+      if (grant) headers["X-Demo-Grant"] = grant;
       if (spoof) {
         headers["X-Forwarded-For"] = spoof;
         headers.Forwarded = "for=" + spoof;
@@ -73,7 +82,7 @@ async function fixture(t) {
       }
       const req = request(
         {
-          method: "POST",
+          method,
           hostname: "127.0.0.1",
           port: servers[replica].address().port,
           localAddress: ip,
@@ -87,6 +96,7 @@ async function fixture(t) {
             resolve({
               status: res.statusCode,
               retry: res.headers["retry-after"],
+              expires: res.headers["x-demo-session-expires-at"],
               body: JSON.parse(Buffer.concat(chunks).toString()),
             });
           } catch (error) {
@@ -105,6 +115,7 @@ async function fixture(t) {
     db: databases[0],
     pool: first,
     grants,
+    send,
     open: (options) => send("/v1/sessions", { key: randomUUID(), ...options }),
     reset: (id, expectedGeneration, resetId, options) =>
       send("/v1/sessions/" + id + "/reset", {
@@ -188,6 +199,161 @@ test(
     assert.equal(
       (await open({ subject, key })).body.sessionId,
       first.body.sessionId,
+    );
+  },
+);
+
+test(
+  "only accepted session activity renews the shared idle deadline up to the hard expiry",
+  { timeout: 20_000 },
+  async (t) => {
+    let productCalls = 0;
+    const { db, pool, open, send } = await fixture(
+      t,
+      (_product, _id, _generation, tail) => {
+        productCalls++;
+        return Response.json(
+          {},
+          { status: tail.startsWith("cart/") ? 422 : 200 },
+        );
+      },
+    );
+    const subject = owner();
+    const key = randomUUID();
+    const opened = await open({ subject, key });
+    const id = opened.body.sessionId;
+    const path = "/v1/sessions/" + id;
+    const timestamps = async () =>
+      (
+        await pool.query(
+          `SELECT expires_at, idle_expires_at, clock_timestamp() AS now
+         FROM demo_session WHERE id = $1`,
+          [id],
+        )
+      ).rows[0];
+    const initial = await timestamps();
+    assert.equal(initial.expires_at - initial.idle_expires_at, 90 * 60_000);
+    assert.equal(opened.body.expiresAt, initial.idle_expires_at.toISOString());
+    await pool.query(
+      `UPDATE demo_session SET state = 'READY',
+        idle_expires_at = clock_timestamp() + interval '45 seconds' WHERE id = $1`,
+      [id],
+    );
+    const aged = await timestamps();
+    assert.equal(
+      (await send(path, { subject, method: "GET", replica: 1 })).status,
+      200,
+    );
+    assert.equal((await open({ subject, key, replica: 1 })).body.sessionId, id);
+    const issued = await send(path + "/grant", { subject });
+    assert.equal(issued.status, 200);
+    assert.equal(
+      Date.parse(issued.body.expiresAt),
+      Math.floor(aged.idle_expires_at.getTime() / 1000) * 1000,
+    );
+    const grant = issued.body.grant;
+    const get = (tail, options = {}) =>
+      send(path + "/" + tail, { subject, grant, method: "GET", ...options });
+    assert.equal((await get("catalog", { grant: "forged" })).status, 403);
+    assert.equal((await get("catalog", { subject: owner() })).status, 404);
+    assert.equal((await get("scenarios")).status, 200);
+    assert.equal((await get("assessments/" + randomUUID())).status, 200);
+    assert.equal(
+      (
+        await send(path + "/cart/items/" + randomUUID(), {
+          subject,
+          grant,
+          method: "PUT",
+          data: { quantity: -1 },
+        })
+      ).status,
+      422,
+    );
+    assert.equal(productCalls, 2);
+    assert.deepEqual(
+      (await timestamps()).idle_expires_at,
+      aged.idle_expires_at,
+    );
+
+    const catalog = await get("catalog", { replica: 1 });
+    assert.equal(catalog.status, 200);
+    const active = await timestamps();
+    assert(Date.parse(catalog.expires) - aged.now >= 30 * 60_000);
+    assert.equal(catalog.expires, active.idle_expires_at.toISOString());
+    assert.deepEqual(active.expires_at, initial.expires_at);
+
+    await pool.query(
+      "UPDATE demo_session SET expires_at = clock_timestamp() + interval '20 seconds' WHERE id = $1",
+      [id],
+    );
+    const capped = await get("cart");
+    const hard = (await timestamps()).expires_at;
+    assert.equal(capped.expires, hard.toISOString());
+    assert.equal(
+      (await db.read(subject, id)).deadline_at.toISOString(),
+      hard.toISOString(),
+    );
+    await pool.query("ALTER TABLE demo_session DROP COLUMN idle_expires_at");
+    await migrate(pool);
+    assert.deepEqual((await timestamps()).idle_expires_at, hard);
+    await migrate(pool);
+    assert.deepEqual((await timestamps()).idle_expires_at, hard);
+  },
+);
+
+test(
+  "an idle session frees capacity, revokes its grant and cannot complete an in-progress reset",
+  { timeout: 20_000 },
+  async (t) => {
+    const { db, pool, open, reset, send } = await fixture(t);
+    const subject = owner();
+    const key = randomUUID();
+    const {
+      body: { sessionId: id },
+    } = await open({ subject, key });
+    const path = "/v1/sessions/" + id;
+    await pool.query("UPDATE demo_session SET state = 'READY' WHERE id = $1", [
+      id,
+    ]);
+    const oldGrant = (await send(path + "/grant", { subject })).body.grant;
+    const ready = await db.read(subject, id);
+    const resetId = randomUUID();
+    assert.equal((await reset(id, 1, resetId, { subject })).status, 202);
+    const claim = await db.claim();
+    assert.equal(claim.id, resetId);
+    assert.equal(await db.recordActivity(ready), undefined);
+
+    await pool.query(
+      "UPDATE demo_session SET idle_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1",
+      [id],
+    );
+    for (const ip of ["127.0.0.41", "127.0.0.42", "127.0.0.43", "127.0.0.44"])
+      assert.equal((await open({ subject, ip, replica: 1 })).status, 202);
+    assert.equal(
+      (await send(path + "/grant", { subject, replica: 1 })).status,
+      410,
+    );
+    assert.equal(
+      (await send(path + "/cart", { subject, method: "GET", grant: oldGrant }))
+        .status,
+      410,
+    );
+    assert.equal(
+      (await reset(id, 1, resetId, { subject, replica: 1 })).status,
+      410,
+    );
+    assert.equal((await open({ subject, key })).body.state, "EXPIRED");
+    assert.equal(await db.acknowledge(claim, "ecommerce", 1), false);
+    await db.settle(claim, true);
+    await db.expire();
+    await db.expire();
+    const expired = await db.read(subject, id);
+    assert.equal(expired.state, "EXPIRED");
+    assert.equal(expired.generation, 2);
+    assert.equal(expired.membership_version, 3);
+    assert.equal(
+      await db.finishRun(ready, randomUUID(), true, {}).catch((e) => e.code),
+      "RUN_NO_LONGER_ACTIVE",
     );
   },
 );
