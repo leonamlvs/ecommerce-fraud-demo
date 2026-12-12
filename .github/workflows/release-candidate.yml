@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: leonamlvs/ecommerce
-          ref: a0590342119d15db10b774d0db44cfd2e1cf5705
+          ref: 0a264c5803bbb7f61fb7720b76fd3243df3e7cfc
           path: products/ecommerce
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

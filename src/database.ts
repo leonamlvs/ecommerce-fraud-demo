@@ -40,6 +40,14 @@ export async function migrate(pool: Pool) {
         UNIQUE(owner, create_key)
       );
       CREATE INDEX IF NOT EXISTS demo_sessions_by_owner ON demo_session (owner, expires_at);
+      CREATE INDEX IF NOT EXISTS demo_live_sessions ON demo_session (expires_at) WHERE state <> 'EXPIRED';
+      CREATE TABLE IF NOT EXISTS demo_session_admission (
+        session_id uuid PRIMARY KEY REFERENCES demo_session(id) ON DELETE CASCADE,
+        peer text NOT NULL CHECK (peer ~ '^[0-9a-f]{64}$'),
+        admitted_at timestamptz NOT NULL DEFAULT clock_timestamp()
+      );
+      CREATE INDEX IF NOT EXISTS demo_session_admission_peer ON demo_session_admission (peer, admitted_at);
+      CREATE INDEX IF NOT EXISTS demo_session_admission_expiry ON demo_session_admission (admitted_at);
       CREATE TABLE IF NOT EXISTS demo_reset (
         session_id uuid NOT NULL REFERENCES demo_session(id),
         id uuid NOT NULL,
@@ -54,6 +62,10 @@ export async function migrate(pool: Pool) {
         UNIQUE(session_id, generation),
         CHECK ((lease IS NULL) = (lease_until IS NULL))
       );
+      ALTER TABLE demo_reset ADD COLUMN IF NOT EXISTS requested_at timestamptz;
+      UPDATE demo_reset SET requested_at = least(next_attempt, clock_timestamp()) WHERE requested_at IS NULL;
+      ALTER TABLE demo_reset ALTER COLUMN requested_at SET DEFAULT clock_timestamp(),
+        ALTER COLUMN requested_at SET NOT NULL;
       CREATE INDEX IF NOT EXISTS demo_reset_work ON demo_reset (next_attempt) WHERE attempts < 5;
       CREATE TABLE IF NOT EXISTS demo_run (
         id uuid PRIMARY KEY,
@@ -209,11 +221,10 @@ export function createDatabase(pool: Pool) {
   return {
     read: (subject: string, sessionId: string) =>
       owned(pool, subject, sessionId),
-    create(subject: string, key: string) {
+    create(subject: string, key: string, peer: string) {
       return transaction(async (client) => {
         await client.query(
-          "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
-          [subject],
+          "SELECT pg_advisory_xact_lock(hashtextextended('demo-session-admission',0))",
         );
         const prior = (
           await client.query<Session>(
@@ -227,13 +238,30 @@ export function createDatabase(pool: Pool) {
             await resumeExhausted(client, existing);
           return existing;
         }
-        const limit = (
-          await client.query<{ full: boolean }>(
-            "SELECT count(*) >= 4 AS full FROM demo_session WHERE owner = $1 AND expires_at > clock_timestamp()",
-            [subject],
+        const limits = required(
+          (
+            await client.query<{ owner_full: boolean; global_full: boolean }>(
+              `SELECT count(*) FILTER (WHERE owner = $1) >= 4 AS owner_full,
+              count(*) >= 10 AS global_full FROM demo_session
+              WHERE state <> 'EXPIRED' AND expires_at > statement_timestamp()`,
+              [subject],
+            )
+          ).rows[0],
+        );
+        if (limits.owner_full) throw new Problem(429, "SESSION_LIMIT");
+        if (limits.global_full) throw new Problem(429, "SESSION_CAPACITY");
+        const rate = (
+          await client.query<{ retry_after: number }>(
+            `SELECT greatest(1, ceil(extract(epoch FROM
+               min(admitted_at) + interval '10 minutes' - statement_timestamp())))::integer AS retry_after
+             FROM demo_session_admission WHERE peer = $1
+               AND admitted_at > statement_timestamp() - interval '10 minutes'
+             HAVING count(*) >= 3`,
+            [peer],
           )
         ).rows[0];
-        if (limit?.full) throw new Problem(429, "SESSION_LIMIT");
+        if (rate)
+          throw new Problem(429, "SESSION_RATE_LIMIT", rate.retry_after);
         const id = randomUUID();
         const session = required(
           (
@@ -244,6 +272,10 @@ export function createDatabase(pool: Pool) {
               [id, subject, key],
             )
           ).rows[0],
+        );
+        await client.query(
+          "INSERT INTO demo_session_admission (session_id, peer) VALUES ($1, $2)",
+          [id, peer],
         );
         await newOperation(client, id, randomUUID(), 1);
         return session;
@@ -279,14 +311,20 @@ export function createDatabase(pool: Pool) {
         ready(session);
         if (session.generation !== expectedGeneration)
           throw new Problem(409, "RESET_CONFLICT");
-        const generation = expectedGeneration + 1;
-        const tooSoon = (
-          await client.query<{ too_soon: boolean }>(
-            "SELECT next_attempt > clock_timestamp() - interval '1 second' AS too_soon FROM demo_reset WHERE session_id = $1 AND generation = $2",
+        if (session.generation >= 4)
+          throw new Problem(429, "RESET_QUOTA_EXCEEDED");
+        const recentReset = (
+          await client.query<{ retry_after: number }>(
+            `SELECT greatest(1, ceil(extract(epoch FROM
+              requested_at + interval '1 minute' - statement_timestamp())))::integer AS retry_after
+              FROM demo_reset WHERE session_id = $1 AND generation = $2 AND generation > 1
+                AND requested_at > statement_timestamp() - interval '1 minute'`,
             [sessionId, expectedGeneration],
           )
         ).rows[0];
-        if (tooSoon?.too_soon) throw new Problem(429, "RESET_RATE_LIMIT");
+        if (recentReset)
+          throw new Problem(429, "RESET_RATE_LIMIT", recentReset.retry_after);
+        const generation = expectedGeneration + 1;
         const updated = required(
           (
             await client.query<Session>(
@@ -502,12 +540,19 @@ export function createDatabase(pool: Pool) {
     },
     async expire() {
       await pool.query(`
-        WITH expired AS (
+        WITH expired_admissions AS (
+          SELECT session_id FROM demo_session_admission
+          WHERE admitted_at <= statement_timestamp() - interval '10 minutes'
+          ORDER BY admitted_at LIMIT 128 FOR UPDATE SKIP LOCKED
+        ), purged AS (
+          DELETE FROM demo_session_admission AS admission USING expired_admissions
+          WHERE admission.session_id = expired_admissions.session_id
+        ), expired_sessions AS (
           SELECT id FROM demo_session WHERE state <> 'EXPIRED' AND expires_at <= clock_timestamp()
           ORDER BY expires_at, id LIMIT 16 FOR UPDATE SKIP LOCKED
         )
         UPDATE demo_session SET state = 'EXPIRED', membership_version = membership_version + 1
-        FROM expired WHERE demo_session.id = expired.id
+        FROM expired_sessions WHERE demo_session.id = expired_sessions.id
       `);
       await pool.query(`
         UPDATE demo_session s SET state = 'RESET_FAILED'

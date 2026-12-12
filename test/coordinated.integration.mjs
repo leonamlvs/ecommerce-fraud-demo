@@ -470,19 +470,6 @@ test(
       "RECEIVED",
     );
 
-    const readyToReset = (generation) =>
-      eventually(
-        async () =>
-          (
-            await demoDb.query(
-              "SELECT next_attempt <= clock_timestamp()-interval '1 second' AS elapsed FROM demo_reset WHERE session_id=$1 AND generation=$2",
-              [createdA.sessionId, generation],
-            )
-          ).rows[0].elapsed,
-        (elapsed) => elapsed,
-      );
-    await readyToReset(1);
-
     failActivation = true;
     const reset = { resetId: randomUUID(), expectedGeneration: 1 };
     const startReset = await call(a, first + "/reset", 202, {
@@ -643,7 +630,10 @@ test(
     });
     await call(a, first + "/cart", 403, { grant: viewer });
 
-    await readyToReset(2);
+    await demoDb.query(
+      "UPDATE demo_reset SET requested_at = clock_timestamp() - interval '1 minute' WHERE session_id = $1 AND generation = 2",
+      [createdA.sessionId],
+    );
     failActivation = true;
     const interrupted = { resetId: randomUUID(), expectedGeneration: 2 };
     await call(a, first + "/reset", 202, { method: "POST", data: interrupted });
