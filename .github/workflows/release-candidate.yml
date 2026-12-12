@@ -1,0 +1,85 @@
+name: Release candidate
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/release-candidate.yml"
+      - "scripts/check-release.sh"
+  push:
+    branches: [feature/m6.1-coordinated-demo-reset]
+    paths:
+      - ".github/workflows/release-candidate.yml"
+      - "scripts/check-release.sh"
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: leonamlvs/ecommerce
+          ref: fae580a479ef6f2ec625f091ac2f48ff8e3b9eaf
+          path: products/ecommerce
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: leonamlvs/fraud-engine
+          ref: aabbb289d8fc42fb54bc17c6d856f89be5d2b055
+          path: products/fraud-engine
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: |
+            products/ecommerce/package-lock.json
+            products/fraud-engine/package-lock.json
+      - working-directory: products/ecommerce
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install tsc -p apps/api/tsconfig.build.json
+          npx --no-install playwright install --with-deps --only-shell chromium
+      - name: Audit the production lockfiles
+        run: |
+          (cd products/ecommerce && npm audit --omit=dev --audit-level=high)
+          (cd products/fraud-engine && npm audit --omit=dev --audit-level=high)
+      - name: Install the verified Trivy release
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/trivy-bin"
+          cd "$RUNNER_TEMP/trivy-bin"
+          curl --fail --silent --show-error --location --retry 3 \
+            -o trivy.tar.gz https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          printf '%s  %s\n' c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 trivy.tar.gz | sha256sum -c -
+          tar -xzf trivy.tar.gz trivy
+          echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
+      - name: Build and verify the digest-pinned browser journey
+        run: bash scripts/check-release.sh products/ecommerce products/fraud-engine "$RUNNER_TEMP/release-evidence"
+      - name: Retain manifest, scans and smoke evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-evidence
+          path: |
+            ${{ runner.temp }}/release-evidence/*.json
+            ${{ runner.temp }}/release-evidence/*.yaml
+            ${{ runner.temp }}/release-evidence/*.log
+          retention-days: 14
+      - name: Retain the validated image archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-images
+          path: |
+            ${{ runner.temp }}/release-evidence/*.image.tar.gz
+            ${{ runner.temp }}/release-evidence/SHA256SUMS
+          compression-level: 0
+          retention-days: 14
