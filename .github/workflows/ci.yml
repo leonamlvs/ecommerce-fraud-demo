@@ -28,13 +28,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: leonamlvs/ecommerce
-          ref: 693591f33481ed7539277b816b665649f32095b8
+          ref: a0590342119d15db10b774d0db44cfd2e1cf5705
           path: products/ecommerce
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: leonamlvs/fraud-engine
-          ref: d9adc405476fe59c1f5685c747e2b9637f187350
+          ref: 87e3858ce752f0313c67618fcf0b309e67b01b9a
           path: products/fraud-engine
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
