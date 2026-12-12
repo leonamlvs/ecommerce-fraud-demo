@@ -187,11 +187,23 @@ test(
     let coordinator;
     let workerSlots;
     let failActivation = false;
+    let failPrepare = false;
+    let failExpiry = false;
     const requests = [];
+    const expiryFailures = [];
     const proxy = createServer((req, res) => {
       const path = req.url;
       if (path.includes("/reset/")) requests.push(path);
       if (failActivation && path.endsWith("/reset/activate")) {
+        req.resume();
+        return res.writeHead(503).end();
+      }
+      if (failPrepare && path.endsWith("/reset/prepare")) {
+        req.resume();
+        return res.writeHead(503).end();
+      }
+      if (failExpiry && path.endsWith("/expire")) {
+        expiryFailures.push(path);
         req.resume();
         return res.writeHead(503).end();
       }
@@ -267,6 +279,35 @@ test(
     await start();
     await get(undefined, "/v1/sessions/" + randomUUID(), 401);
     await get(feService, "/v1/sessions/" + randomUUID(), 401);
+
+    // No delayed initial prepare can recreate a session after terminal expiry.
+    const unopened = randomUUID();
+    const earlyPrepare = {
+      resetId: randomUUID(),
+      generation: 1,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+    for (const [origin, token] of [
+      [env.EC_ORIGIN, ecService],
+      [env.FE_ORIGIN, feService],
+    ]) {
+      const endpoint = internal + unopened;
+      await request(origin, undefined, endpoint + "/expire", 401, {
+        method: "POST",
+      });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        assert.deepEqual(
+          await request(origin, token, endpoint + "/expire", 200, {
+            method: "POST",
+          }),
+          { sessionId: unopened, state: "EXPIRED" },
+        );
+      }
+      await request(origin, token, endpoint + "/reset/prepare", 410, {
+        method: "POST",
+        data: earlyPrepare,
+      });
+    }
 
     const createA = { method: "POST", key: randomUUID() };
     const [createdA, repeatedA, createdB] = await Promise.all([
@@ -634,7 +675,19 @@ test(
       "UPDATE demo_reset SET requested_at = clock_timestamp() - interval '1 minute' WHERE session_id = $1 AND generation = 2",
       [createdA.sessionId],
     );
-    failActivation = true;
+    workerSlots = await feDb.connect();
+    await workerSlots.query("BEGIN");
+    await workerSlots.query(
+      "SELECT position FROM assessment_worker_slot FOR UPDATE",
+    );
+    const participant = await grant(a, first);
+    const pending = await submit(a, first, participant, payload());
+    assert.equal(
+      (await readDecision(a, first, participant, pending.assessmentId)).status,
+      "RECEIVED",
+    );
+    failPrepare = true;
+    failExpiry = true;
     const interrupted = { resetId: randomUUID(), expectedGeneration: 2 };
     await call(a, first + "/reset", 202, { method: "POST", data: interrupted });
     await eventually(
@@ -642,27 +695,127 @@ test(
       (status) => status.state === "RESET_FAILED",
     );
 
-    // Expiration wins during a reset, independently of the token lifetime.
-    await Promise.all([
-      demoDb.query(
-        "UPDATE demo_session SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
-        [createdA.sessionId],
-      ),
-      ecDb.query(
-        "UPDATE demo_session_local SET expires_at=clock_timestamp()-interval '1 second' WHERE session_id=$1",
-        [createdA.sessionId],
-      ),
-      feDb.query(
-        "UPDATE demo_session_local SET expires_at=clock_timestamp()-interval '1 second' WHERE session_id=$1",
-        [createdA.sessionId],
-      ),
-    ]);
+    const localState = async (pool) =>
+      (
+        await pool.query(
+          "SELECT state, current_generation, expires_at > clock_timestamp() AS before_absolute_deadline FROM demo_session_local WHERE session_id=$1",
+          [createdA.sessionId],
+        )
+      ).rows[0];
+    assert.deepEqual(await localState(ecDb), {
+      state: "RESETTING",
+      current_generation: "3",
+      before_absolute_deadline: true,
+    });
+    assert.deepEqual(await localState(feDb), {
+      state: "READY",
+      current_generation: "2",
+      before_absolute_deadline: true,
+    });
+
+    // Change only the coordinator's idle clock. Both products keep their absolute deadlines.
+    const {
+      rows: [{ expires_at: hardDeadline }],
+    } = await demoDb.query(
+      "UPDATE demo_session SET idle_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1 RETURNING expires_at",
+      [createdA.sessionId],
+    );
     assert.equal((await get(a, first)).state, "EXPIRED");
     await call(a, first + "/grant", 410, { method: "POST" });
     await call(a, first + "/reset", 410, {
       method: "POST",
       data: interrupted,
     });
+    const delivery = async () =>
+      (
+        await demoDb.query(
+          `SELECT product, delivered_at IS NOT NULL AS delivered
+        FROM demo_expiry_delivery WHERE session_id=$1 ORDER BY product`,
+          [createdA.sessionId],
+        )
+      ).rows;
+    await eventually(
+      delivery,
+      (rows) =>
+        rows.length === 2 &&
+        rows[0].delivered &&
+        !rows[1].delivered &&
+        expiryFailures.length > 0,
+    );
+    assert.deepEqual(await localState(ecDb), {
+      state: "EXPIRED",
+      current_generation: "3",
+      before_absolute_deadline: true,
+    });
+    assert.equal((await localState(feDb)).state, "READY");
+    const pendingExecution = async () =>
+      (
+        await feDb.query(
+          "SELECT state, attempts, fence FROM assessment_execution WHERE assessment_id=$1",
+          [pending.assessmentId],
+        )
+      ).rows[0];
+    assert.deepEqual(await pendingExecution(), {
+      state: "RECEIVED",
+      attempts: 0,
+      fence: null,
+    });
+
+    await stop();
+    failExpiry = false;
+    failPrepare = false;
+    await start();
+    await eventually(
+      delivery,
+      (rows) => rows.length === 2 && rows.every(({ delivered }) => delivered),
+    );
+    assert.deepEqual(await localState(feDb), {
+      state: "EXPIRED",
+      current_generation: "2",
+      before_absolute_deadline: true,
+    });
+    assert.deepEqual(await pendingExecution(), {
+      state: "FINISHED",
+      attempts: 0,
+      fence: null,
+    });
+    assert.equal(
+      (
+        await feDb.query(
+          "SELECT count(*)::int AS count FROM assessment_result WHERE assessment_id=$1",
+          [pending.assessmentId],
+        )
+      ).rows[0].count,
+      0,
+    );
+    assert.deepEqual(
+      (
+        await feDb.query(
+          "SELECT pending,running FROM assessment_tenant_load WHERE tenant_id=$1",
+          [env.DEMO_FRAUD_TENANT_ID],
+        )
+      ).rows,
+      [{ pending: 0, running: 0 }],
+    );
+    for (const [origin, token, phase] of [
+      [env.EC_ORIGIN, ecService, "seed"],
+      [env.FE_ORIGIN, feService, "prepare"],
+    ]) {
+      await request(
+        origin,
+        token,
+        internal + createdA.sessionId + "/reset/" + phase,
+        410,
+        {
+          method: "POST",
+          data: {
+            resetId: interrupted.resetId,
+            generation: 3,
+            expiresAt: hardDeadline.toISOString(),
+          },
+        },
+      );
+    }
     await request(
       env.EC_ORIGIN,
       ecService,
@@ -677,6 +830,10 @@ test(
         "/generations/3/assessments/" +
         next.assessmentId,
       409,
+    );
+    assert.equal(
+      (await readDecision(b, second, grantB, bDecision.assessmentId)).status,
+      "COMPLETED",
     );
     assert.deepEqual(
       await call(b, second + "/cart", 200, { grant: grantB }),

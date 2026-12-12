@@ -4,6 +4,7 @@ import { assessmentRetry, type RunResult } from "./playground.js";
 import {
   loopback,
   Problem,
+  products,
   type Product,
   type Role,
   type State,
@@ -87,7 +88,25 @@ export async function migrate(pool: Pool) {
         CHECK ((status IN ('PASSED','FAILED')) = (result IS NOT NULL))
       );
       CREATE UNIQUE INDEX IF NOT EXISTS demo_run_active ON demo_run(session_id) WHERE status = 'RUNNING';
+      CREATE TABLE IF NOT EXISTS demo_expiry_delivery (
+        session_id uuid NOT NULL REFERENCES demo_session(id),
+        product text NOT NULL CHECK (product IN ('ecommerce', 'fraudEngine')),
+        next_attempt timestamptz NOT NULL DEFAULT clock_timestamp(),
+        lease uuid,
+        delivered_at timestamptz,
+        PRIMARY KEY (session_id, product),
+        CHECK (delivered_at IS NULL OR lease IS NULL)
+      );
+      CREATE INDEX IF NOT EXISTS demo_expiry_delivery_pending
+        ON demo_expiry_delivery (product, next_attempt, session_id) WHERE delivered_at IS NULL;
     `);
+    await client.query(
+      `INSERT INTO demo_expiry_delivery (session_id, product)
+       SELECT id, destination.product FROM demo_session CROSS JOIN unnest($1::text[]) AS destination(product)
+       WHERE state = 'EXPIRED' AND expires_at > statement_timestamp()
+       ON CONFLICT DO NOTHING`,
+      [products],
+    );
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");
@@ -116,6 +135,7 @@ type Operation = {
   attempts: number;
 };
 export type Claim = Operation & { expires_at: Date; lease: string };
+type ExpiryClaim = { session_id: string; product: Product; lease: string };
 export type { Session };
 
 type Run = {
@@ -583,8 +603,34 @@ export function createDatabase(pool: Pool) {
         );
       });
     },
+    async claimExpiry(product: Product) {
+      const {
+        rows: [claim],
+      } = await pool.query<ExpiryClaim>(
+        `WITH candidate AS (
+           SELECT session_id FROM demo_expiry_delivery
+           WHERE product = $1 AND delivered_at IS NULL AND next_attempt <= statement_timestamp()
+           ORDER BY next_attempt, session_id LIMIT 1 FOR UPDATE SKIP LOCKED
+         )
+         UPDATE demo_expiry_delivery d SET lease = $2, next_attempt = clock_timestamp() + interval '15 seconds'
+         FROM candidate WHERE d.session_id = candidate.session_id AND d.product = $1
+         RETURNING d.session_id, d.product, d.lease`,
+        [product, randomUUID()],
+      );
+      return claim;
+    },
+    async settleExpiry(claim: ExpiryClaim, delivered: boolean) {
+      await pool.query(
+        `UPDATE demo_expiry_delivery SET lease = NULL,
+           delivered_at = CASE WHEN $4::boolean THEN clock_timestamp() END,
+           next_attempt = clock_timestamp() + interval '5 seconds'
+         WHERE session_id = $1 AND product = $2 AND lease = $3 AND delivered_at IS NULL`,
+        [claim.session_id, claim.product, claim.lease, delivered],
+      );
+    },
     async expire() {
-      await pool.query(`
+      await pool.query(
+        `
         WITH expired_admissions AS (
           SELECT session_id FROM demo_session_admission
           WHERE admitted_at <= statement_timestamp() - interval '10 minutes'
@@ -599,10 +645,15 @@ export function createDatabase(pool: Pool) {
           UPDATE demo_session SET state = 'EXPIRED', membership_version = membership_version + 1
           FROM expired_sessions WHERE demo_session.id = expired_sessions.id
           RETURNING demo_session.id
+        ), deliveries AS (
+          INSERT INTO demo_expiry_delivery (session_id, product)
+          SELECT id, destination.product FROM revoked CROSS JOIN unnest($1::text[]) AS destination(product)
         )
         UPDATE demo_run SET status = 'EXPIRED'
         FROM revoked WHERE demo_run.session_id = revoked.id AND demo_run.status = 'RUNNING'
-      `);
+      `,
+        [products],
+      );
       await pool.query(`
         UPDATE demo_session s SET state = 'RESET_FAILED'
         FROM demo_reset r WHERE r.session_id = s.id AND r.generation = s.generation
