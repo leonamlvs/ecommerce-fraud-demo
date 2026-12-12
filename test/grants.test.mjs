@@ -12,7 +12,7 @@ const session = {
   generation: 1,
   role: "participant",
   membership_version: 1,
-  expires_at: new Date(Date.now() + 120_000),
+  deadline_at: new Date(Date.now() + 120_000),
 };
 test("grants bind the signed role, version, subject and generation", () => {
   const { grant } = grants.issue(session);
@@ -41,7 +41,7 @@ test("grants bind the signed role, version, subject and generation", () => {
   });
 });
 test("a grant cannot outlive a session", () => {
-  const expired = { ...session, expires_at: new Date(Date.now() - 1000) };
+  const expired = { ...session, deadline_at: new Date(Date.now() - 1000) };
   assert.throws(() => grants.require(grants.issue(expired).grant, expired), {
     code: "GRANT_REVOKED",
   });
