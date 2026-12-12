@@ -7,8 +7,7 @@ fe="$(cd -- "${2:?Pass a built Fraud Engine checkout}" && pwd)"
 group="${3:-all}"
 
 commerce() (
-  export POSTGRES_PORT=57534 POSTGRES_PASSWORD="$(openssl rand -hex 24)"
-  export DATABASE_URL="postgresql://ecommerce:$POSTGRES_PASSWORD@127.0.0.1:$POSTGRES_PORT/ecommerce"
+  export POSTGRES_PORT=0 POSTGRES_PASSWORD="$(openssl rand -hex 24)"
   export SHOWCASE_STORE_ORIGIN="http://127.0.0.1:53009"
   project="demo-showcase-$(openssl rand -hex 8)"
   compose=(docker compose --env-file /dev/null -p "$project")
@@ -28,6 +27,12 @@ commerce() (
   }
   trap cleanup EXIT
   "${compose[@]}" up -d --wait --wait-timeout 65 postgres
+  postgres_address="$("${compose[@]}" port postgres 5432)"
+  if [[ ! "$postgres_address" =~ ^127\.0\.0\.1:[1-9][0-9]*$ ]]; then
+    echo 'Expected a published loopback address for showcase PostgreSQL.' >&2
+    exit 1
+  fi
+  export DATABASE_URL="postgresql://ecommerce:$POSTGRES_PASSWORD@$postgres_address/ecommerce"
   MIGRATION_DATABASE_URL="$DATABASE_URL" npm run db:migrate
   env -u PAYMENT_MODE HOST=127.0.0.1 PORT=53009 PAYMENT_TRANSPORT=database \
     node apps/api/dist/main.js > "$scratch/api.log" 2>&1 &
