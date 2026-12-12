@@ -94,6 +94,20 @@ export function productClients(config: Record<Product, ServiceConfig>) {
     fraudEngine: service(config.fraudEngine),
   };
   return {
+    async expire(product: Product, sessionId: string) {
+      const response = await clients[product](sessionId + "/expire", "POST");
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        throw new Problem(503, "PRODUCT_EXPIRY_UNAVAILABLE");
+      }
+      const result: unknown = await response.json();
+      if (
+        !object(result) ||
+        result.sessionId !== sessionId ||
+        result.state !== "EXPIRED"
+      )
+        throw new Problem(503, "INVALID_PRODUCT_RECEIPT");
+    },
     forward(
       product: Product,
       sessionId: string,
@@ -144,10 +158,23 @@ export function productClients(config: Record<Product, ServiceConfig>) {
 }
 export type ProductClients = ReturnType<typeof productClients>;
 
-export function resetWorker(db: Database, service: ProductClients) {
+function poll(cycle: () => Promise<void>) {
   let current: Promise<void> | undefined;
+  const timer = setInterval(() => {
+    current ??= cycle()
+      .catch(() => console.warn("Demo coordinator will retry"))
+      .finally(() => {
+        current = undefined;
+      });
+  }, 250);
+  return async () => {
+    clearInterval(timer);
+    await current;
+  };
+}
+
+export function resetWorker(db: Database, service: ProductClients) {
   async function cycle() {
-    await db.expire();
     const claim = await db.claim();
     if (!claim) return;
     try {
@@ -165,15 +192,25 @@ export function resetWorker(db: Database, service: ProductClients) {
       await db.settle(claim, false);
     }
   }
-  const timer = setInterval(() => {
-    current ??= cycle()
-      .catch(() => console.warn("Demo coordinator will retry"))
-      .finally(() => {
-        current = undefined;
-      });
-  }, 250);
+
+  const workers = [
+    poll(db.expire),
+    poll(cycle),
+    ...products.map((product) =>
+      poll(async () => {
+        const claim = await db.claimExpiry(product);
+        if (!claim) return;
+        try {
+          await service.expire(product, claim.session_id);
+        } catch {
+          await db.settleExpiry(claim, false);
+          return;
+        }
+        await db.settleExpiry(claim, true);
+      }),
+    ),
+  ];
   return async () => {
-    clearInterval(timer);
-    await current;
+    await Promise.all(workers.map((stop) => stop()));
   };
 }

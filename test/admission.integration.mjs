@@ -355,6 +355,35 @@ test(
       await db.finishRun(ready, randomUUID(), true, {}).catch((e) => e.code),
       "RUN_NO_LONGER_ACTIVE",
     );
+
+    await pool.query("DROP TABLE demo_expiry_delivery");
+    await migrate(pool);
+    await migrate(pool);
+    const oldLease = await db.claimExpiry("ecommerce");
+    assert.equal(oldLease.session_id, id);
+    assert.equal(await db.claimExpiry("ecommerce"), undefined);
+    const fraud = await db.claimExpiry("fraudEngine");
+    assert.equal(fraud.session_id, id);
+    await db.settleExpiry(fraud, true);
+    await pool.query(
+      "UPDATE demo_expiry_delivery SET next_attempt = clock_timestamp() WHERE session_id = $1 AND product = 'ecommerce'",
+      [id],
+    );
+    const renewedLease = await db.claimExpiry("ecommerce");
+    assert.notEqual(renewedLease.lease, oldLease.lease);
+    await db.settleExpiry(oldLease, true);
+    assert.deepEqual(
+      (
+        await pool.query(
+          "SELECT delivered_at, lease FROM demo_expiry_delivery WHERE session_id = $1 AND product = 'ecommerce'",
+          [id],
+        )
+      ).rows,
+      [{ delivered_at: null, lease: renewedLease.lease }],
+    );
+    await db.settleExpiry(renewedLease, true);
+    assert.equal(await db.claimExpiry("ecommerce"), undefined);
+    assert.equal(await db.claimExpiry("fraudEngine"), undefined);
   },
 );
 
