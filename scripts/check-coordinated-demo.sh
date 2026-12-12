@@ -103,6 +103,7 @@ if [[ "$mode" == "serve" ]]; then
   pids+=("$!")
   wait "${pids[-1]}"
 else
+  (cd "$demo" && node --test test/admission.integration.mjs)
   (cd "$demo" && node --test test/coordinated.integration.mjs)
   (cd "$demo" && node --test test/browser.integration.mjs)
 fi
