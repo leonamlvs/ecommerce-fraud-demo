@@ -89,6 +89,28 @@ test(
     await expect(
       page.getByRole("list", { name: "Attempts" }).locator("li").last(),
     ).toContainText("409");
+    await page
+      .getByRole("combobox", { name: "Scenario" })
+      .selectOption("D09_POLICY_COMPARISON");
+    const threshold = page.getByRole("slider", {
+      name: "Policy B decline threshold",
+    });
+    await threshold.press("End");
+    await expect(threshold).toHaveValue("100");
+    await page.getByRole("button", { name: "Run scenario" }).click();
+    await expect(page.locator("#run-result")).toHaveText("Scenario passed");
+    await expect(page.locator("#comparison-caption")).toHaveText(
+      /1000 synthetic cases.*seed 42.*100/,
+    );
+    await expect(
+      page.getByRole("rowheader", { name: "False positive rate" }),
+    ).toBeVisible();
+    await page.getByText("Score distribution", { exact: true }).click();
+    await expect(page.locator("#distribution-rows tr")).toHaveCount(10);
+    assert.equal(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+      390,
+    );
     page.once("dialog", (dialog) => dialog.accept());
     await page.getByRole("button", { name: "Restore test data" }).click();
     await expect(
@@ -96,6 +118,7 @@ test(
     ).toBeVisible();
     await expect(page.locator("#cart")).toHaveText("Your cart is empty.");
     await expect(page.locator("#run-result")).toBeEmpty();
+    await expect(page.locator("#comparison-result")).toBeHidden();
     page.once("dialog", (dialog) => dialog.accept());
     await page.getByRole("button", { name: "Restore test data" }).click();
     await expect(page.getByRole("alert")).toHaveText(

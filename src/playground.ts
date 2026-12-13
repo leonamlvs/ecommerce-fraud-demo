@@ -2,12 +2,47 @@ import { object, uuid } from "./protocol.js";
 import type { ProductClients } from "./products.js";
 
 export const assessmentRetry = "D05_ASSESSMENT";
+export const policyComparison = "D09_POLICY_COMPARISON";
 const submissions = 5;
-export const scenarios = [{ id: assessmentRetry, submissions }] as const;
+export const policyComparisonLimits = {
+  size: 1000,
+  minimumDecline: 31,
+  maximumDecline: 100,
+  defaultDecline: 70,
+} as const;
+const {
+  size: comparisonSize,
+  minimumDecline,
+  maximumDecline,
+} = policyComparisonLimits;
+export const scenarios = [
+  { id: assessmentRetry, submissions },
+  { id: policyComparison, ...policyComparisonLimits },
+] as const;
+
+export function parseRun(input: unknown) {
+  if (!object(input)) return;
+  const { scenarioId, declineThreshold } = input;
+  if (scenarioId === assessmentRetry && Object.keys(input).length === 1)
+    return { scenarioId, declineThreshold: null } as const;
+  if (
+    scenarioId === policyComparison &&
+    Object.keys(input).length === 2 &&
+    typeof declineThreshold === "number" &&
+    Number.isInteger(declineThreshold) &&
+    declineThreshold >= minimumDecline &&
+    declineThreshold <= maximumDecline
+  )
+    return { scenarioId, declineThreshold } as const;
+}
+
+export type RunInput = NonNullable<ReturnType<typeof parseRun>>;
+
+type RunScope = { sessionId: string; generation: number; runId: string };
 
 export async function runAssessmentRetry(
   clients: ProductClients,
-  scope: { sessionId: string; generation: number; runId: string },
+  scope: RunScope,
   canContinue: () => Promise<boolean>,
 ) {
   const { sessionId, generation, runId } = scope;
@@ -98,7 +133,151 @@ export async function runAssessmentRetry(
   };
 }
 
-export type RunResult = Omit<
-  Awaited<ReturnType<typeof runAssessmentRetry>>,
-  "passed"
->;
+function isCount(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= comparisonSize
+  );
+}
+
+function readPolicy(value: unknown, version: string) {
+  if (
+    !object(value) ||
+    value.version !== version ||
+    !object(value.counts) ||
+    !object(value.confusionMatrix) ||
+    !Array.isArray(value.reasons) ||
+    value.reasons.length > 16 ||
+    !Array.isArray(value.scoreDistribution) ||
+    value.scoreDistribution.length !== 10
+  )
+    return;
+  const { APPROVE, REVIEW, DECLINE } = value.counts;
+  const { tp, fp, tn, fn } = value.confusionMatrix;
+  if (
+    !isCount(APPROVE) ||
+    !isCount(REVIEW) ||
+    !isCount(DECLINE) ||
+    !isCount(tp) ||
+    !isCount(fp) ||
+    !isCount(tn) ||
+    !isCount(fn) ||
+    APPROVE + REVIEW + DECLINE !== comparisonSize ||
+    tp + fp !== DECLINE ||
+    tn + fn !== APPROVE
+  )
+    return;
+  const reasons = [];
+  for (const item of value.reasons as unknown[]) {
+    if (
+      !object(item) ||
+      typeof item.reason !== "string" ||
+      !/^[A-Z][A-Z0-9_]{0,63}$/.test(item.reason) ||
+      !isCount(item.count)
+    )
+      return;
+    reasons.push({ reason: item.reason, count: item.count });
+  }
+  const distribution = [];
+  for (const [index, bin] of (value.scoreDistribution as unknown[]).entries()) {
+    const from = index * 10;
+    const to = index === 9 ? 100 : from + 9;
+    if (
+      !object(bin) ||
+      bin.from !== from ||
+      bin.to !== to ||
+      !isCount(bin.FRAUD) ||
+      !isCount(bin.LEGITIMATE)
+    )
+      return;
+    distribution.push({
+      from,
+      to,
+      fraud: bin.FRAUD,
+      legitimate: bin.LEGITIMATE,
+    });
+  }
+  const fraudCount = distribution.reduce((sum, bin) => sum + bin.fraud, 0);
+  if (
+    distribution.reduce((sum, bin) => sum + bin.legitimate, fraudCount) !==
+    comparisonSize
+  )
+    return;
+  return {
+    version,
+    counts: { APPROVE, REVIEW, DECLINE },
+    confusionMatrix: { tp, fp, tn, fn },
+    reasons,
+    distribution,
+    fraudCount,
+  };
+}
+
+function readComparison(
+  value: unknown,
+  scope: RunScope,
+  declineThreshold: number,
+) {
+  if (
+    !object(value) ||
+    value.sessionId !== scope.sessionId ||
+    value.generation !== scope.generation ||
+    value.declineThreshold !== declineThreshold ||
+    !object(value.dataset) ||
+    value.dataset.version !== "synthetic-dataset-v1" ||
+    value.dataset.seed !== 42 ||
+    value.dataset.size !== comparisonSize
+  )
+    return;
+  const a = readPolicy(value.a, "synthetic-policy-v1");
+  const b = readPolicy(value.b, "synthetic-policy-v2");
+  if (!a || !b || a.fraudCount !== b.fraudCount) return;
+  return { seed: value.dataset.seed, size: value.dataset.size, a, b };
+}
+
+export async function runPolicyComparison(
+  clients: ProductClients,
+  scope: RunScope,
+  declineThreshold: number,
+) {
+  const start = performance.now();
+  let httpStatus: number | null = null;
+  let comparison: ReturnType<typeof readComparison>;
+  try {
+    const response = await clients.forward(
+      "fraudEngine",
+      scope.sessionId,
+      scope.generation,
+      "policy-comparison",
+      "POST",
+      { declineThreshold },
+    );
+    httpStatus = response.status;
+    if (httpStatus === 200)
+      comparison = readComparison(
+        await response.json(),
+        scope,
+        declineThreshold,
+      );
+    else await response.body?.cancel();
+  } catch {
+    // A transport failure is recorded without exposing internal response details.
+  }
+  return {
+    passed: comparison !== undefined,
+    comparison: comparison ?? null,
+    timeline: [
+      {
+        httpStatus,
+        observedAt: new Date().toISOString(),
+        durationMs: Math.round(performance.now() - start),
+      },
+    ],
+  };
+}
+
+export type RunResult =
+  | Omit<Awaited<ReturnType<typeof runAssessmentRetry>>, "passed">
+  | Omit<Awaited<ReturnType<typeof runPolicyComparison>>, "passed">;

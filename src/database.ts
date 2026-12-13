@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
-import { assessmentRetry, type RunResult } from "./playground.js";
+import {
+  assessmentRetry,
+  policyComparison,
+  policyComparisonLimits,
+  type RunInput,
+  type RunResult,
+} from "./playground.js";
 import {
   loopback,
   Problem,
@@ -81,7 +87,7 @@ export async function migrate(pool: Pool) {
         session_id uuid NOT NULL REFERENCES demo_session(id),
         generation integer NOT NULL CHECK (generation >= 1),
         client_key uuid NOT NULL,
-        scenario_id text NOT NULL CHECK (scenario_id = '${assessmentRetry}'),
+        scenario_id text NOT NULL,
         status text NOT NULL CHECK (status IN ('RUNNING','PASSED','FAILED','EXPIRED')),
         started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
         deadline_at timestamptz NOT NULL,
@@ -89,6 +95,18 @@ export async function migrate(pool: Pool) {
         UNIQUE(session_id, generation, client_key),
         CHECK ((status IN ('PASSED','FAILED')) = (result IS NOT NULL))
       );
+      ALTER TABLE demo_run ADD COLUMN IF NOT EXISTS decline_threshold smallint;
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT FROM pg_constraint
+          WHERE conrelid = 'demo_run'::regclass AND conname = 'demo_run_scenario_configuration') THEN
+          ALTER TABLE demo_run DROP CONSTRAINT IF EXISTS demo_run_scenario_id_check;
+          ALTER TABLE demo_run ADD CONSTRAINT demo_run_scenario_configuration CHECK (
+            (scenario_id = '${assessmentRetry}' AND decline_threshold IS NULL) OR
+            (scenario_id = '${policyComparison}' AND decline_threshold IS NOT NULL
+              AND decline_threshold BETWEEN ${policyComparisonLimits.minimumDecline} AND ${policyComparisonLimits.maximumDecline})
+          );
+        END IF;
+      END $$;
       CREATE UNIQUE INDEX IF NOT EXISTS demo_run_active ON demo_run(session_id) WHERE status = 'RUNNING';
       CREATE TABLE IF NOT EXISTS demo_expiry_delivery (
         session_id uuid NOT NULL REFERENCES demo_session(id),
@@ -144,6 +162,7 @@ type Run = {
   id: string;
   generation: number;
   scenario_id: string;
+  decline_threshold: number | null;
   status: "RUNNING" | "PASSED" | "FAILED" | "EXPIRED";
   started_at: Date;
   deadline_at: Date;
@@ -155,6 +174,9 @@ export function runView(run: Run) {
     runId: run.id,
     generation: run.generation,
     scenarioId: run.scenario_id,
+    ...(run.decline_threshold === null
+      ? {}
+      : { declineThreshold: run.decline_threshold }),
     status: run.status,
     startedAt: run.started_at,
     deadlineAt: run.deadline_at,
@@ -426,7 +448,7 @@ export function createDatabase(pool: Pool) {
         return updated;
       });
     },
-    startRun(session: Session, key: string) {
+    startRun(session: Session, key: string, input: RunInput) {
       return transaction(async (client) => {
         const current = ready(
           await owned(client, session.owner, session.id, true),
@@ -448,7 +470,14 @@ export function createDatabase(pool: Pool) {
             [session.id, session.generation, key],
           )
         ).rows[0];
-        if (prior) return { run: prior, created: false as const };
+        if (prior) {
+          if (
+            prior.scenario_id !== input.scenarioId ||
+            prior.decline_threshold !== input.declineThreshold
+          )
+            throw new Problem(409, "RUN_CONFLICT");
+          return { run: prior, created: false as const };
+        }
         const limits = (
           await client.query<{ active: boolean; full: boolean }>(
             `SELECT count(*) >= 20 AS full,
@@ -472,14 +501,15 @@ export function createDatabase(pool: Pool) {
         const run = required(
           (
             await client.query<Run>(
-              `INSERT INTO demo_run (id,session_id,generation,client_key,scenario_id,status,deadline_at)
-          VALUES ($1,$2,$3,$4,$5,'RUNNING',least($6::timestamptz, clock_timestamp() + interval '30 seconds')) RETURNING *`,
+              `INSERT INTO demo_run (id,session_id,generation,client_key,scenario_id,decline_threshold,status,deadline_at)
+          VALUES ($1,$2,$3,$4,$5,$6,'RUNNING',least($7::timestamptz, clock_timestamp() + interval '30 seconds')) RETURNING *`,
               [
                 randomUUID(),
                 session.id,
                 session.generation,
                 key,
-                assessmentRetry,
+                input.scenarioId,
+                input.declineThreshold,
                 updated.deadline_at,
               ],
             )
@@ -492,7 +522,7 @@ export function createDatabase(pool: Pool) {
       const {
         rows: [run],
       } = await pool.query<Run>(
-        `SELECT id,generation,scenario_id,started_at,deadline_at,result,
+        `SELECT id,generation,scenario_id,decline_threshold,started_at,deadline_at,result,
         CASE WHEN status = 'RUNNING' AND deadline_at <= clock_timestamp() THEN 'EXPIRED' ELSE status END AS status
         FROM demo_run WHERE session_id = $1 AND generation = $2 AND id = $3`,
         [session.id, session.generation, runId],
