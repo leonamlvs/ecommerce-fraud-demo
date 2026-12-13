@@ -388,6 +388,45 @@ test(
 );
 
 test(
+  "the expanded scenario constraint preserves old D05 executions on upgrade",
+  { timeout: 20_000 },
+  async (t) => {
+    const { db, pool, open } = await fixture(t);
+    const subject = owner();
+    const {
+      body: { sessionId },
+    } = await open({ subject });
+    await pool.query(`
+      ALTER TABLE demo_run DROP CONSTRAINT demo_run_scenario_configuration;
+      ALTER TABLE demo_run DROP COLUMN decline_threshold;
+      ALTER TABLE demo_run ADD CHECK (scenario_id = 'D05_ASSESSMENT');
+    `);
+    const id = randomUUID();
+    const result = {
+      metrics: {
+        matchingReceipts: 5,
+        distinctAssessments: 1,
+        conflictingRequestRejected: true,
+      },
+      timeline: [],
+    };
+    await pool.query(
+      `INSERT INTO demo_run (id,session_id,generation,client_key,scenario_id,status,deadline_at,result)
+       VALUES ($1,$2,1,$3,'D05_ASSESSMENT','PASSED',statement_timestamp(),$4)`,
+      [id, sessionId, randomUUID(), result],
+    );
+    await migrate(pool);
+    await migrate(pool);
+    const session = await db.read(subject, sessionId);
+    const prior = await db.readRun(session, id);
+    assert.equal(prior.scenario_id, "D05_ASSESSMENT");
+    assert.equal(prior.decline_threshold, null);
+    assert.equal(prior.status, "PASSED");
+    assert.deepEqual(prior.result, result);
+  },
+);
+
+test(
   "retention removes one expired context and preserves recent and active sessions",
   { timeout: 20_000 },
   async (t) => {

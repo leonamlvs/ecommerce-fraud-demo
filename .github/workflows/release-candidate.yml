@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: leonamlvs/fraud-engine
-          ref: 4302c71d9b5f1e8283ce5f18e941a4b696c9b268
+          ref: 1bf8a91aae4f7a94d6ca2ef3de31a8f7283f5063
           path: products/fraud-engine
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
