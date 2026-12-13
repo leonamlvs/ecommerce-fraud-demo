@@ -388,6 +388,60 @@ test(
 );
 
 test(
+  "retention removes one expired context and preserves recent and active sessions",
+  { timeout: 20_000 },
+  async (t) => {
+    const { db, pool, open, send } = await fixture(t);
+    const subject = owner();
+    const key = randomUUID();
+    const old = (await open({ subject, key })).body.sessionId;
+    const recent = (await open({ subject })).body.sessionId;
+    const active = (await open({ subject })).body.sessionId;
+    await pool.query(
+      `UPDATE demo_session SET expires_at = statement_timestamp() - interval '24 hours',
+        idle_expires_at = statement_timestamp() - interval '25 hours' WHERE id = $1`,
+      [old],
+    );
+    await pool.query(
+      "UPDATE demo_session SET idle_expires_at = statement_timestamp() - interval '23 hours' WHERE id = $1",
+      [recent],
+    );
+    await db.expire();
+    await pool.query(
+      `INSERT INTO demo_run (id, session_id, generation, client_key, scenario_id, status, deadline_at)
+      VALUES ($1,$2,1,$3,'D05_ASSESSMENT','EXPIRED',clock_timestamp())`,
+      [randomUUID(), old, randomUUID()],
+    );
+    await db.purgeExpired();
+    await db.purgeExpired();
+    await Promise.all(
+      [
+        "demo_session_admission",
+        "demo_run",
+        "demo_reset",
+        "demo_expiry_delivery",
+      ].map(async (table) => {
+        const result = await pool.query(
+          `SELECT session_id FROM ${table} WHERE session_id = $1`,
+          [old],
+        );
+        assert.equal(result.rowCount, 0);
+      }),
+    );
+    assert.equal(
+      (await send("/v1/sessions/" + old, { subject, method: "GET" })).status,
+      404,
+    );
+    assert.equal((await db.read(subject, recent)).state, "EXPIRED");
+    assert.equal((await db.read(subject, active)).state, "PROVISIONING");
+    assert.notEqual(
+      (await open({ subject, key, ip: "127.0.0.42" })).body.sessionId,
+      old,
+    );
+  },
+);
+
+test(
   "distinct owners and peers share the ten-session cap while an account keeps its own smaller limit",
   { timeout: 20_000 },
   async (t) => {
