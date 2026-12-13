@@ -158,7 +158,7 @@ export function productClients(config: Record<Product, ServiceConfig>) {
 }
 export type ProductClients = ReturnType<typeof productClients>;
 
-function poll(cycle: () => Promise<void>) {
+function poll(cycle: () => Promise<void>, interval = 250) {
   let current: Promise<void> | undefined;
   const timer = setInterval(() => {
     current ??= cycle()
@@ -166,7 +166,7 @@ function poll(cycle: () => Promise<void>) {
       .finally(() => {
         current = undefined;
       });
-  }, 250);
+  }, interval);
   return async () => {
     clearInterval(timer);
     await current;
@@ -195,6 +195,7 @@ export function resetWorker(db: Database, service: ProductClients) {
 
   const workers = [
     poll(db.expire),
+    poll(db.purgeExpired, 5000),
     poll(cycle),
     ...products.map((product) =>
       poll(async () => {
