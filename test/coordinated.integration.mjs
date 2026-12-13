@@ -478,7 +478,8 @@ test(
         grant: token,
         data: assessment,
       });
-    const bDecision = await submit(b, second, grantB, payload());
+    const bAssessment = payload();
+    const bDecision = await submit(b, second, grantB, bAssessment);
     const readDecision = (user, path, token, id, status = 200) =>
       call(user, path + "/assessments/" + id, status, { grant: token });
     assert.equal(
@@ -838,6 +839,40 @@ test(
     assert.deepEqual(
       await call(b, second + "/cart", 200, { grant: grantB }),
       otherCart,
+    );
+
+    // The product integration tests fill the real quota. Move this disposable
+    // session to the boundary to exercise the end-to-end HTTP contract.
+    const quota = (generation, accepted) =>
+      feDb.query(
+        "UPDATE demo_assessment_usage SET accepted=$3 WHERE session_id=$1 AND generation=$2",
+        [createdB.sessionId, generation, accepted],
+      );
+    assert.equal((await quota(1, 300)).rowCount, 1);
+    const blocked = payload();
+    const attempt = (status, data, key = data.requestId) =>
+      call(b, second + "/assessments", status, {
+        method: "POST",
+        key,
+        grant: grantB,
+        data,
+      });
+    assert.deepEqual(await attempt(429, blocked), {
+      code: "ASSESSMENT_GENERATION_QUOTA_EXCEEDED",
+    });
+    assert.deepEqual(await attempt(202, bAssessment, randomUUID()), bDecision);
+    assert.equal((await quota(0, 900)).rowCount, 1);
+    assert.deepEqual(await attempt(429, blocked), {
+      code: "ASSESSMENT_SESSION_QUOTA_EXCEEDED",
+    });
+    assert.equal(
+      (
+        await feDb.query(
+          "SELECT count(*)::int AS count FROM assessment_acceptance WHERE session_id=$1 AND external_order_id=$2",
+          [createdB.sessionId, blocked.externalOrderId],
+        )
+      ).rows[0].count,
+      0,
     );
   },
 );
