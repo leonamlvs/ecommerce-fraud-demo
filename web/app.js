@@ -4,7 +4,7 @@ const messages = {
     language: "Idioma",
     title: "Explore a demo",
     description:
-      "Use uma sessão de teste para explorar a loja e verificar a idempotência do motor antifraude.",
+      "Explore a loja e execute cenários sintéticos do motor antifraude.",
     login: "Entrar com conta sintética",
     start: "Iniciar sessão",
     resume: "Retomar sessão",
@@ -13,9 +13,38 @@ const messages = {
     reset: "Restaurar dados de teste",
     catalog: "Catálogo",
     cart: "Carrinho",
+    scenarioLabel: "Cenário",
     scenario: "Idempotência da avaliação",
     scenarioHelp:
       "O cenário envia cinco solicitações iguais e repete a chave com um conteúdo diferente.",
+    comparison: "Comparação de políticas A/B",
+    comparisonHelp:
+      "Compare duas políticas sintéticas na mesma amostra. Ajuste o limiar de recusa de B.",
+    declineThreshold: "Limiar de recusa de B",
+    measure: "Métrica",
+    reasons: "Motivos agregados",
+    distribution: "Distribuição por pontuação",
+    score: "Pontuação",
+    fraudA: "A fraude",
+    legitimateA: "A legítimo",
+    fraudB: "B fraude",
+    legitimateB: "B legítimo",
+    sample: "casos sintéticos",
+    seed: "seed",
+    approved: "Aprovações",
+    reviewed: "Revisões",
+    declined: "Recusas",
+    tp: "Fraudes recusadas",
+    fp: "Legítimos recusados",
+    tn: "Legítimos aprovados",
+    fn: "Fraudes aprovadas",
+    falsePositiveRate: "Taxa de falsos positivos",
+    falseNegativeRate: "Taxa de falsos negativos",
+    precision: "Precisão",
+    recall: "Sensibilidade",
+    coverage: "Cobertura binária",
+    retryConflict:
+      "O conteúdo desta execução mudou. Escolha o cenário e tente novamente.",
     run: "Executar cenário",
     attempts: "Tentativas",
     add: "Adicionar",
@@ -51,8 +80,7 @@ const messages = {
     skip: "Skip to content",
     language: "Language",
     title: "Explore the demo",
-    description:
-      "Use a test session to browse the store and verify fraud assessment idempotency.",
+    description: "Browse the store and run synthetic fraud scenarios.",
     login: "Sign in with a synthetic account",
     start: "Start session",
     resume: "Resume session",
@@ -61,9 +89,37 @@ const messages = {
     reset: "Restore test data",
     catalog: "Catalog",
     cart: "Cart",
+    scenarioLabel: "Scenario",
     scenario: "Assessment idempotency",
     scenarioHelp:
       "The scenario submits five identical requests and reuses the key with a different payload.",
+    comparison: "A/B policy comparison",
+    comparisonHelp:
+      "Compare two synthetic policies on the same sample. Adjust policy B’s decline threshold.",
+    declineThreshold: "Policy B decline threshold",
+    measure: "Metric",
+    reasons: "Aggregate reasons",
+    distribution: "Score distribution",
+    score: "Score",
+    fraudA: "A fraud",
+    legitimateA: "A legitimate",
+    fraudB: "B fraud",
+    legitimateB: "B legitimate",
+    sample: "synthetic cases",
+    seed: "seed",
+    approved: "Approved",
+    reviewed: "In review",
+    declined: "Declined",
+    tp: "Fraud declined",
+    fp: "Legitimate declined",
+    tn: "Legitimate approved",
+    fn: "Fraud approved",
+    falsePositiveRate: "False positive rate",
+    falseNegativeRate: "False negative rate",
+    precision: "Precision",
+    recall: "Recall",
+    coverage: "Binary coverage",
+    retryConflict: "This run's input changed. Choose a scenario and try again.",
     run: "Run scenario",
     attempts: "Attempts",
     add: "Add",
@@ -97,6 +153,9 @@ const messages = {
 };
 const $ = (selector) => document.querySelector(selector);
 const language = $("#language");
+const scenario = $("#scenario");
+const declineThreshold = $("#decline-threshold");
+const comparisonScenario = "D09_POLICY_COMPARISON";
 language.value = localStorage.getItem("demo-language") === "en" ? "en" : "pt";
 const t = () => messages[language.value];
 let loggedIn = false;
@@ -104,7 +163,7 @@ let session;
 let catalog = [];
 let cart = [];
 let lastRun;
-let runKey;
+let pendingRun;
 let pendingReset;
 let busy = false;
 let status = "";
@@ -152,6 +211,89 @@ function text(tag, value) {
   element.textContent = value;
   return element;
 }
+
+function renderComparison(comparison) {
+  $("#comparison-result").hidden = !comparison;
+  $("#comparison-reasons").hidden = !comparison;
+  $("#comparison-distribution").hidden = !comparison;
+  if (!comparison) return;
+  const { a, b, size, seed } = comparison;
+  const percent = new Intl.NumberFormat(document.documentElement.lang, {
+    style: "percent",
+    maximumFractionDigits: 1,
+  });
+  const rate = (part, total) =>
+    total ? `${percent.format(part / total)} (${part}/${total})` : "—";
+  function values({ counts, confusionMatrix: { tp, fp, tn, fn } }) {
+    return [
+      counts.APPROVE,
+      counts.REVIEW,
+      counts.DECLINE,
+      tp,
+      fp,
+      tn,
+      fn,
+      rate(fp, fp + tn),
+      rate(fn, fn + tp),
+      rate(tp, tp + fp),
+      rate(tp, tp + fn),
+      rate(tp + fp + tn + fn, size),
+    ];
+  }
+  const labels = [
+    "approved",
+    "reviewed",
+    "declined",
+    "tp",
+    "fp",
+    "tn",
+    "fn",
+    "falsePositiveRate",
+    "falseNegativeRate",
+    "precision",
+    "recall",
+    "coverage",
+  ];
+  const before = values(a);
+  const after = values(b);
+  $("#comparison-caption").textContent =
+    `${size} ${t().sample} · ${t().seed} ${seed} · ${t().declineThreshold} ${lastRun.declineThreshold}`;
+  $("#comparison-metrics").replaceChildren(
+    ...labels.map((label, index) => {
+      const row = text("tr", "");
+      const name = text("th", t()[label]);
+      name.scope = "row";
+      row.append(name, text("td", before[index]), text("td", after[index]));
+      return row;
+    }),
+  );
+  $("#reason-list").replaceChildren(
+    ...[a, b].map((policy, index) =>
+      text(
+        "li",
+        `${index === 0 ? "A" : "B"} · ${policy.reasons.map(({ reason, count }) => `${reason} (${count})`).join(", ")}`,
+      ),
+    ),
+  );
+  $("#distribution-rows").replaceChildren(
+    ...a.distribution.map((bin, index) => {
+      const candidate = b.distribution[index];
+      const row = text("tr", "");
+      const range = text("th", `${bin.from}–${bin.to}`);
+      range.scope = "row";
+      row.append(
+        range,
+        ...[
+          bin.fraud,
+          bin.legitimate,
+          candidate.fraud,
+          candidate.legitimate,
+        ].map((count) => text("td", count)),
+      );
+      return row;
+    }),
+  );
+}
 const formatTime = (time) =>
   new Intl.DateTimeFormat(document.documentElement.lang, {
     hour: "numeric",
@@ -172,6 +314,13 @@ function render() {
   $("#error").textContent = t()[problem] ?? "";
   const canWrite = session?.role === "participant";
   $("#run").disabled = busy || !canWrite;
+  scenario.disabled = busy;
+  declineThreshold.disabled = busy;
+  const comparing = scenario.value === comparisonScenario;
+  $("#threshold-control").hidden = !comparing;
+  $("#scenario-help").textContent = comparing
+    ? t().comparisonHelp
+    : t().scenarioHelp;
   $("#reset").disabled = busy || !canWrite;
   if (session?.state !== "READY") return;
 
@@ -242,6 +391,7 @@ function render() {
       " " +
       metrics.distinctAssessments
     : outcome;
+  renderComparison(lastRun?.result?.comparison);
   $("#observations").replaceChildren(
     ...(lastRun?.result?.timeline ?? []).map((event) =>
       text(
@@ -266,10 +416,12 @@ function handle(error) {
     problem = "sessionExpired";
   } else {
     status = "";
+    if (error.message === "RUN_CONFLICT") pendingRun = undefined;
     problem =
       {
         RUN_QUOTA_EXCEEDED: "quota",
         RUN_IN_PROGRESS: "oneRun",
+        RUN_CONFLICT: "retryConflict",
         SESSION_LIMIT: "sessionLimit",
         SESSION_CAPACITY: "sessionCapacity",
         SESSION_RATE_LIMIT: "sessionRate",
@@ -329,7 +481,7 @@ async function open() {
   const key = sessionStorage.getItem("demo-create-key") ?? crypto.randomUUID();
   if (!found) {
     pendingReset = undefined;
-    runKey = undefined;
+    pendingRun = undefined;
     lastRun = undefined;
     if (id) sessionStorage.removeItem("demo-create-key");
     const createKey = id ? crypto.randomUUID() : key;
@@ -356,6 +508,13 @@ language.addEventListener("change", () => {
   localStorage.setItem("demo-language", language.value);
   render();
 });
+scenario.addEventListener("change", () => {
+  lastRun = undefined;
+  render();
+});
+declineThreshold.addEventListener("input", () => {
+  $("#threshold-value").value = declineThreshold.value;
+});
 $("#start").addEventListener("click", () => void perform(open, "loading"));
 $("#reset").addEventListener("click", () => {
   if (!window.confirm(t().resetConfirm)) return;
@@ -370,7 +529,7 @@ $("#reset").addEventListener("click", () => {
     });
     session = await waitReady(session, pendingReset);
     pendingReset = undefined;
-    runKey = undefined;
+    pendingRun = undefined;
     lastRun = undefined;
     await refresh();
   }, "loading");
@@ -379,13 +538,18 @@ $("#run").addEventListener(
   "click",
   () =>
     void perform(async () => {
-      runKey ??= crypto.randomUUID();
+      const data = { scenarioId: scenario.value };
+      if (scenario.value === comparisonScenario)
+        data.declineThreshold = Number(declineThreshold.value);
+      const signature = JSON.stringify(data);
+      if (pendingRun?.signature !== signature)
+        pendingRun = { key: crypto.randomUUID(), signature };
       const access = await grant();
       lastRun = await call(path() + "/runs", {
         method: "POST",
-        key: runKey,
+        key: pendingRun.key,
         grant: access,
-        data: { scenarioId: "D05_ASSESSMENT" },
+        data,
       });
       while (lastRun.status === "RUNNING") {
         await pause(300);
@@ -393,7 +557,7 @@ $("#run").addEventListener(
           grant: access,
         });
       }
-      runKey = undefined;
+      pendingRun = undefined;
     }, "running"),
 );
 $("#logout").addEventListener("click", async () => {
@@ -402,7 +566,7 @@ $("#logout").addEventListener("click", async () => {
     loggedIn = false;
     session = undefined;
     lastRun = undefined;
-    runKey = undefined;
+    pendingRun = undefined;
     pendingReset = undefined;
     problem = "";
     status = "";

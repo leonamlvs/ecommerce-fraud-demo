@@ -379,6 +379,7 @@ test(
     const otherCart = await changeCart(b, second, grantB, 2);
 
     const scenario = "D05_ASSESSMENT";
+    const comparisonScenario = "D09_POLICY_COMPARISON";
     const startRun = (
       user,
       path,
@@ -390,7 +391,18 @@ test(
       call(user, path + "/runs", status, { method: "POST", grant, data, key });
     assert.deepEqual(
       await call(a, first + "/scenarios", 200, { grant: grantA }),
-      { scenarios: [{ id: scenario, submissions: 5 }] },
+      {
+        scenarios: [
+          { id: scenario, submissions: 5 },
+          {
+            id: comparisonScenario,
+            size: 1000,
+            minimumDecline: 31,
+            maximumDecline: 100,
+            defaultDecline: 70,
+          },
+        ],
+      },
     );
     await startRun(a, first, grantA, 400, { scenarioId: "UNKNOWN" });
     await startRun(a, first, grantA, 400, {
@@ -406,6 +418,15 @@ test(
     );
     assert.equal(
       (await startRun(a, first, grantA, 429)).code,
+      "RUN_IN_PROGRESS",
+    );
+    assert.equal(
+      (
+        await startRun(a, first, grantA, 429, {
+          scenarioId: comparisonScenario,
+          declineThreshold: 70,
+        })
+      ).code,
       "RUN_IN_PROGRESS",
     );
     await demoDb.query(
@@ -459,6 +480,94 @@ test(
       run,
     );
     await call(b, second + "/runs/" + run.runId, 404, { grant: grantB });
+    const compare = { scenarioId: comparisonScenario, declineThreshold: 70 };
+    for (const declineThreshold of [30, 101, 70.5, "70"])
+      await startRun(a, first, grantA, 400, { ...compare, declineThreshold });
+    await startRun(a, first, grantA, 400, { ...compare, size: 10000 });
+    assert.equal(
+      (await startRun(a, first, grantA, 409, compare, scenarioKey)).code,
+      "RUN_CONFLICT",
+    );
+    const directComparison =
+      internal + createdA.sessionId + "/generations/1/policy-comparison";
+    await request(env.FE_ORIGIN, undefined, directComparison, 401, {
+      method: "POST",
+      data: { declineThreshold: 70 },
+    });
+    await request(env.FE_ORIGIN, feService, directComparison, 400, {
+      method: "POST",
+      data: { declineThreshold: 70, aVersion: "override" },
+    });
+    const operationalFacts = async () =>
+      (
+        await feDb.query(
+          `SELECT
+        (SELECT count(*) FROM assessment_acceptance WHERE session_id=$1) AS assessments,
+        (SELECT count(*) FROM simulation_run WHERE tenant_id=$2) AS reports,
+        (SELECT count(*) FROM simulation_quota WHERE tenant_id=$2) AS quotas,
+        (SELECT version FROM assessment_policy_active WHERE tenant_id=$2) AS policy`,
+          [createdA.sessionId, env.DEMO_FRAUD_TENANT_ID],
+        )
+      ).rows[0];
+    const beforeComparison = await operationalFacts();
+    const comparisonKey = randomUUID();
+    const baseline = await startRun(
+      a,
+      first,
+      grantA,
+      201,
+      compare,
+      comparisonKey,
+    );
+    assert.equal(baseline.status, "PASSED");
+    assert.equal(baseline.declineThreshold, 70);
+    assert.equal(baseline.result.comparison.seed, 42);
+    assert.equal(baseline.result.comparison.size, 1000);
+    assert.deepEqual(baseline.result.comparison.a.counts, {
+      APPROVE: 386,
+      REVIEW: 389,
+      DECLINE: 225,
+    });
+    assert.deepEqual(baseline.result.comparison.b.confusionMatrix, {
+      tp: 175,
+      fp: 310,
+      tn: 302,
+      fn: 20,
+    });
+    assert.equal(baseline.result.comparison.a.distribution.length, 10);
+    assert.equal(baseline.result.timeline[0].httpStatus, 200);
+    assert.deepEqual(
+      await startRun(a, first, grantA, 200, compare, comparisonKey),
+      baseline,
+    );
+    assert.equal(
+      (
+        await startRun(
+          a,
+          first,
+          grantA,
+          409,
+          { ...compare, declineThreshold: 95 },
+          comparisonKey,
+        )
+      ).code,
+      "RUN_CONFLICT",
+    );
+    const adjusted = await startRun(a, first, grantA, 201, {
+      ...compare,
+      declineThreshold: 95,
+    });
+    assert.equal(adjusted.status, "PASSED");
+    assert.deepEqual(
+      adjusted.result.comparison.a,
+      baseline.result.comparison.a,
+    );
+    assert(
+      adjusted.result.comparison.b.counts.DECLINE <
+        baseline.result.comparison.b.counts.DECLINE,
+    );
+    assert.deepEqual(await operationalFacts(), beforeComparison);
+    await call(b, second + "/runs/" + baseline.runId, 404, { grant: grantB });
     for (let count = 0; count < 20; count++) {
       await demoDb.query(
         `INSERT INTO demo_run (id,session_id,generation,client_key,scenario_id,status,deadline_at)
@@ -468,6 +577,10 @@ test(
     }
     assert.equal(
       (await startRun(b, second, grantB, 429)).code,
+      "RUN_QUOTA_EXCEEDED",
+    );
+    assert.equal(
+      (await startRun(b, second, grantB, 429, compare)).code,
       "RUN_QUOTA_EXCEEDED",
     );
 
@@ -609,6 +722,11 @@ test(
     assert.equal(await storedCatalogSize(createdA.sessionId, 2), 8);
     await readDecision(a, first, fresh, old.assessmentId, 404);
     await call(a, first + "/runs/" + run.runId, 404, { grant: fresh });
+    await call(a, first + "/runs/" + baseline.runId, 404, { grant: fresh });
+    await request(env.FE_ORIGIN, feService, directComparison, 409, {
+      method: "POST",
+      data: { declineThreshold: 70 },
+    });
     await call(a, first + "/cart", 403, { grant: grantA });
 
     await workerSlots.query("ROLLBACK");
@@ -661,6 +779,7 @@ test(
     const viewer = await grant(a, first);
     await call(a, first + "/cart", 200, { grant: viewer });
     await changeCart(a, first, viewer, 5, 403);
+    await startRun(a, first, viewer, 403, compare);
     await call(a, first + "/reset", 403, {
       method: "POST",
       data: { resetId: randomUUID(), expectedGeneration: 2 },

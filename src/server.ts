@@ -9,8 +9,10 @@ import { type createGrants, type createIdentity } from "./identity.js";
 import { type ProductClients } from "./products.js";
 import { object, Problem, uuid, type Product } from "./protocol.js";
 import {
-  assessmentRetry,
+  parseRun,
+  policyComparison,
   runAssessmentRetry,
+  runPolicyComparison,
   scenarios,
 } from "./playground.js";
 
@@ -154,16 +156,10 @@ export function createDemoServer(
         if (tail === "runs" && method === "POST") {
           if (session.role !== "participant")
             throw new Problem(403, "ROLE_FORBIDDEN");
-          const input = await body(req);
+          const input = parseRun(await body(req));
           const key = header(req, "idempotency-key") ?? "";
-          if (
-            !uuid.test(key) ||
-            !object(input) ||
-            Object.keys(input).length !== 1 ||
-            input.scenarioId !== assessmentRetry
-          )
-            throw invalid();
-          const started = await db.startRun(session, key);
+          if (!uuid.test(key) || !input) throw invalid();
+          const started = await db.startRun(session, key, input);
           const { run } = started;
           if (!started.created)
             return json(
@@ -171,20 +167,29 @@ export function createDemoServer(
               run.status === "RUNNING" ? 202 : 200,
               runView(run),
             );
-          const { passed, ...result } = await runAssessmentRetry(
-            clients,
-            { sessionId, generation: session.generation, runId: run.id },
-            async () => {
-              const current = await db.read(subject, sessionId);
-              return (
-                !current.expired &&
-                current.state === "READY" &&
-                current.membership_version === session.membership_version &&
-                current.generation === session.generation &&
-                (await db.readRun(session, run.id)).status === "RUNNING"
-              );
-            },
-          );
+          const scope = {
+            sessionId,
+            generation: session.generation,
+            runId: run.id,
+          };
+          const outcome =
+            input.scenarioId === policyComparison
+              ? await runPolicyComparison(
+                  clients,
+                  scope,
+                  input.declineThreshold,
+                )
+              : await runAssessmentRetry(clients, scope, async () => {
+                  const current = await db.read(subject, sessionId);
+                  return (
+                    !current.expired &&
+                    current.state === "READY" &&
+                    current.membership_version === session.membership_version &&
+                    current.generation === session.generation &&
+                    (await db.readRun(session, run.id)).status === "RUNNING"
+                  );
+                });
+          const { passed, ...result } = outcome;
           const finished = await db.finishRun(session, run.id, passed, result);
           res.setHeader(expiresHeader, started.deadline.toISOString());
           return json(res, 201, runView(finished));
