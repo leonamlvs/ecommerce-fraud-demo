@@ -20,8 +20,7 @@
     <main id="main">
       <h1 data-copy="title">Explore a demo</h1>
       <p data-copy="description">
-        Use uma sessão de teste para explorar a loja e verificar a idempotência
-        do motor antifraude.
+        Explore a loja e execute cenários sintéticos do motor antifraude.
       </p>
       <div class="controls">
         <a href="/oidc/start" id="login" data-copy="login"
@@ -56,17 +55,66 @@
             <ul id="cart"></ul>
           </section>
           <section aria-labelledby="scenario-label" class="panel">
-            <h2 id="scenario-label" data-copy="scenario">
-              Idempotência da avaliação
-            </h2>
-            <p data-copy="scenarioHelp">
-              O cenário envia cinco solicitações iguais e repete a chave com um
-              conteúdo diferente.
-            </p>
+            <h2 id="scenario-label">Playground</h2>
+            <label for="scenario" data-copy="scenarioLabel">Cenário</label>
+            <select id="scenario" aria-describedby="scenario-help">
+              <option value="D05_ASSESSMENT" data-copy="scenario">
+                Idempotência da avaliação
+              </option>
+              <option value="D09_POLICY_COMPARISON" data-copy="comparison">
+                Comparação de políticas A/B
+              </option>
+            </select>
+            <p id="scenario-help"></p>
+            <div id="threshold-control" hidden>
+              <label for="decline-threshold" data-copy="declineThreshold"
+                >Limiar de recusa de B</label
+              >
+              <output for="decline-threshold" id="threshold-value">70</output>
+              <input
+                id="decline-threshold"
+                type="range"
+                min="31"
+                max="100"
+                value="70"
+              />
+            </div>
             <button type="button" id="run" data-copy="run">
               Executar cenário
             </button>
             <p id="run-result" role="status"></p>
+            <table id="comparison-result" hidden>
+              <caption id="comparison-caption"></caption>
+              <thead>
+                <tr>
+                  <th scope="col" data-copy="measure">Métrica</th>
+                  <th scope="col">A</th>
+                  <th scope="col">B</th>
+                </tr>
+              </thead>
+              <tbody id="comparison-metrics"></tbody>
+            </table>
+            <details id="comparison-distribution" hidden>
+              <summary data-copy="distribution">
+                Distribuição por pontuação
+              </summary>
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col" data-copy="score">Pontuação</th>
+                    <th scope="col" data-copy="fraudA">A fraude</th>
+                    <th scope="col" data-copy="legitimateA">A legítimo</th>
+                    <th scope="col" data-copy="fraudB">B fraude</th>
+                    <th scope="col" data-copy="legitimateB">B legítimo</th>
+                  </tr>
+                </thead>
+                <tbody id="distribution-rows"></tbody>
+              </table>
+            </details>
+            <details id="comparison-reasons" hidden>
+              <summary data-copy="reasons">Motivos agregados</summary>
+              <ul id="reason-list"></ul>
+            </details>
             <ol id="observations" aria-label="Tentativas"></ol>
           </section>
         </div>

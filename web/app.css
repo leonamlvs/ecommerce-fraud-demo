@@ -112,6 +112,35 @@ h3 {
   padding-inline-start: 1.5rem;
   overflow-wrap: anywhere;
 }
+#threshold-control {
+  margin-block-end: 0.75rem;
+}
+#decline-threshold {
+  display: block;
+  width: 100%;
+  accent-color: #12453e;
+}
+#comparison-result,
+#comparison-distribution table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+#comparison-caption,
+#comparison-result :is(th, td),
+#comparison-distribution :is(th, td) {
+  text-align: start;
+  padding: 0.25rem;
+}
+#comparison-result tbody tr,
+#comparison-distribution tbody tr {
+  border-block-start: 1px solid #dce8e3;
+}
+#comparison-reasons,
+#comparison-distribution {
+  margin-block-start: 0.75rem;
+  overflow-wrap: anywhere;
+}
 .skip {
   position: absolute;
   transform: translateY(-150%);
