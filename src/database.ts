@@ -47,6 +47,8 @@ export async function migrate(pool: Pool) {
       ALTER TABLE demo_session ALTER COLUMN idle_expires_at SET NOT NULL;
       CREATE INDEX IF NOT EXISTS demo_session_deadlines
         ON demo_session (least(expires_at, idle_expires_at)) WHERE state <> 'EXPIRED';
+      CREATE INDEX IF NOT EXISTS demo_session_retention
+        ON demo_session (least(expires_at, idle_expires_at), id) WHERE state = 'EXPIRED';
       DROP INDEX IF EXISTS demo_live_sessions;
       CREATE TABLE IF NOT EXISTS demo_session_admission (
         session_id uuid PRIMARY KEY REFERENCES demo_session(id) ON DELETE CASCADE,
@@ -660,6 +662,26 @@ export function createDatabase(pool: Pool) {
           AND s.state IN ('PROVISIONING', 'RESETTING') AND ${deadline("s.")} > clock_timestamp()
           AND r.attempts = 5 AND r.lease_until <= clock_timestamp()
       `);
+    },
+    async purgeExpired() {
+      await transaction(async (client) => {
+        const {
+          rows: [session],
+        } = await client.query<{ id: string }>(
+          `SELECT id FROM demo_session WHERE state = 'EXPIRED'
+            AND ${deadline()} <= statement_timestamp() - interval '24 hours'
+            AND expires_at <= statement_timestamp()
+            ORDER BY ${deadline()}, id LIMIT 1 FOR UPDATE SKIP LOCKED`,
+        );
+        if (!session) return;
+        for (const table of ["demo_run", "demo_reset", "demo_expiry_delivery"])
+          await client.query(`DELETE FROM ${table} WHERE session_id = $1`, [
+            session.id,
+          ]);
+        await client.query("DELETE FROM demo_session WHERE id = $1", [
+          session.id,
+        ]);
+      });
     },
   };
 }
