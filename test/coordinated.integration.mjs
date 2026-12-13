@@ -874,5 +874,107 @@ test(
       ).rows[0].count,
       0,
     );
+
+    const retained = createdA.sessionId;
+    const scopedRows = async () => {
+      const [demo, ec, fe] = await Promise.all([
+        demoDb.query("SELECT id FROM demo_session WHERE id=$1", [retained]),
+        ecDb.query(
+          "SELECT session_id FROM demo_session_local WHERE session_id=$1",
+          [retained],
+        ),
+        feDb.query(
+          "SELECT session_id FROM demo_session_local WHERE session_id=$1",
+          [retained],
+        ),
+      ]);
+      return [demo.rowCount, ec.rowCount, fe.rowCount];
+    };
+    assert.deepEqual(await scopedRows(), [1, 1, 1]);
+    const retainedDeadline = new Date(
+      Date.now() - 25 * 60 * 60_000,
+    ).toISOString();
+    await Promise.all([
+      demoDb.query(
+        "UPDATE demo_session SET expires_at=$2, idle_expires_at=$2 WHERE id=$1",
+        [retained, retainedDeadline],
+      ),
+      ecDb.query(
+        "UPDATE demo_session_local SET expires_at=$2, coordinated_expires_at=$2 WHERE session_id=$1",
+        [retained, retainedDeadline],
+      ),
+      feDb.query(
+        "UPDATE demo_session_local SET expires_at=$2, expired_at=$2 WHERE session_id=$1",
+        [retained, retainedDeadline],
+      ),
+    ]);
+    await eventually(
+      scopedRows,
+      (rows) => rows.every((count) => count === 0),
+      18_000,
+    );
+    for (const [pool, tables] of [
+      [demoDb, ["demo_run", "demo_reset", "demo_expiry_delivery"]],
+      [
+        ecDb,
+        [
+          "catalog_sku",
+          "inventory",
+          "cart",
+          "catalog_cache_revision",
+          "demo_coordinated_reset",
+        ],
+      ],
+      [
+        feDb,
+        [
+          "assessment_acceptance",
+          "assessment_execution",
+          "assessment_result",
+          "assessment_snapshot",
+          "outbox_delivery",
+          "kafka_stream_counter",
+          "review_case",
+          "demo_assessment_usage",
+          "demo_coordinated_reset",
+        ],
+      ],
+    ]) {
+      for (const table of tables) {
+        const { rowCount } = await pool.query(
+          `SELECT session_id FROM ${table} WHERE session_id=$1`,
+          [retained],
+        );
+        assert.equal(rowCount, 0, table);
+      }
+    }
+    for (const [origin, token] of [
+      [env.EC_ORIGIN, ecService],
+      [env.FE_ORIGIN, feService],
+    ]) {
+      await request(
+        origin,
+        token,
+        internal + retained + "/reset/prepare",
+        410,
+        {
+          method: "POST",
+          data: {
+            resetId: reset.resetId,
+            generation: 1,
+            expiresAt: retainedDeadline,
+          },
+        },
+      );
+    }
+    await get(a, first, 404);
+    assert.deepEqual(
+      await call(b, second + "/cart", 200, { grant: grantB }),
+      otherCart,
+    );
+    assert.equal(
+      (await readDecision(b, second, grantB, bDecision.assessmentId)).status,
+      "COMPLETED",
+    );
   },
 );
