@@ -125,18 +125,29 @@ h3 {
   accent-color: #12453e;
 }
 #comparison-result,
+#dispute-metrics,
 #comparison-distribution table {
   width: 100%;
   border-collapse: collapse;
   font-variant-numeric: tabular-nums;
 }
 #comparison-caption,
+#dispute-caption,
+#dispute-metrics :is(th, td),
 #comparison-result :is(th, td),
 #comparison-distribution :is(th, td) {
   text-align: start;
   padding: 0.25rem;
 }
+#dispute-metrics {
+  table-layout: fixed;
+  overflow-wrap: anywhere;
+}
+#dispute-metrics thead th:first-child {
+  width: 40%;
+}
 #comparison-result tbody tr,
+#dispute-metrics tbody tr,
 #comparison-distribution tbody tr {
   border-block-start: 1px solid #dce8e3;
 }

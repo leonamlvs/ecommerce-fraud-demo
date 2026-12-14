@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
 import {
   assessmentRetry,
+  disputeFeedback,
   policyComparison,
   policyComparisonLimits,
   policyGovernance,
@@ -99,11 +100,12 @@ export async function migrate(pool: Pool) {
       ALTER TABLE demo_run ADD COLUMN IF NOT EXISTS decline_threshold smallint;
       DO $$ BEGIN
         IF NOT EXISTS (SELECT FROM pg_constraint
-          WHERE conrelid = 'demo_run'::regclass AND conname = 'demo_run_scenario_input') THEN
+          WHERE conrelid = 'demo_run'::regclass AND conname = 'demo_run_scenario_arguments') THEN
           ALTER TABLE demo_run DROP CONSTRAINT IF EXISTS demo_run_scenario_id_check;
           ALTER TABLE demo_run DROP CONSTRAINT IF EXISTS demo_run_scenario_configuration;
-          ALTER TABLE demo_run ADD CONSTRAINT demo_run_scenario_input CHECK (
-            (scenario_id IN ('${assessmentRetry}', '${policyGovernance}') AND decline_threshold IS NULL) OR
+          ALTER TABLE demo_run DROP CONSTRAINT IF EXISTS demo_run_scenario_input;
+          ALTER TABLE demo_run ADD CONSTRAINT demo_run_scenario_arguments CHECK (
+            (scenario_id IN ('${assessmentRetry}', '${policyGovernance}', '${disputeFeedback}') AND decline_threshold IS NULL) OR
             (scenario_id = '${policyComparison}' AND decline_threshold IS NOT NULL
               AND decline_threshold BETWEEN ${policyComparisonLimits.minimumDecline} AND ${policyComparisonLimits.maximumDecline})
           );
