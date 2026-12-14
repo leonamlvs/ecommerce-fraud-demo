@@ -9,10 +9,12 @@ import { type createGrants, type createIdentity } from "./identity.js";
 import { type ProductClients } from "./products.js";
 import { object, Problem, uuid, type Product } from "./protocol.js";
 import {
+  disputeFeedback,
   parseRun,
   policyComparison,
   policyGovernance,
   runAssessmentRetry,
+  runDisputeFeedback,
   runPolicyComparison,
   runPolicyGovernance,
   scenarios,
@@ -174,26 +176,34 @@ export function createDemoServer(
             generation: session.generation,
             runId: run.id,
           };
-          const outcome =
-            input.scenarioId === policyComparison
-              ? await runPolicyComparison(
-                  clients,
-                  scope,
-                  input.declineThreshold,
-                )
-              : input.scenarioId === policyGovernance
-                ? await runPolicyGovernance(clients, scope)
-                : await runAssessmentRetry(clients, scope, async () => {
-                    const current = await db.read(subject, sessionId);
-                    return (
-                      !current.expired &&
-                      current.state === "READY" &&
-                      current.membership_version ===
-                        session.membership_version &&
-                      current.generation === session.generation &&
-                      (await db.readRun(session, run.id)).status === "RUNNING"
-                    );
-                  });
+          async function canContinue() {
+            const current = await db.read(subject, sessionId);
+            return (
+              !current.expired &&
+              current.state === "READY" &&
+              current.membership_version === session.membership_version &&
+              current.generation === session.generation &&
+              (await db.readRun(session, run.id)).status === "RUNNING"
+            );
+          }
+          let outcome;
+          switch (input.scenarioId) {
+            case policyComparison:
+              outcome = await runPolicyComparison(
+                clients,
+                scope,
+                input.declineThreshold,
+              );
+              break;
+            case policyGovernance:
+              outcome = await runPolicyGovernance(clients, scope);
+              break;
+            case disputeFeedback:
+              outcome = await runDisputeFeedback(clients, scope, canContinue);
+              break;
+            default:
+              outcome = await runAssessmentRetry(clients, scope, canContinue);
+          }
           const { passed, ...result } = outcome;
           const finished = await db.finishRun(session, run.id, passed, result);
           res.setHeader(expiresHeader, started.deadline.toISOString());

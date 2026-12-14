@@ -130,6 +130,24 @@ test(
     await expect(page.locator("#governance-after")).toContainText(
       /policy-[a-f0-9-]{36}/,
     );
+    await page
+      .getByRole("combobox", { name: "Scenario" })
+      .selectOption("D11_DISPUTE_FEEDBACK");
+    await page.getByRole("button", { name: "Run scenario" }).click();
+    await expect(
+      page.getByRole("table", { name: "Feedback by stage" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Original approval preserved (v1)"),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("row", { name: "False negatives 0 0 1" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("row", {
+        name: "Assessments with a confirmed outcome 0/1 0/1 1/1",
+      }),
+    ).toBeVisible();
     assert.equal(
       await page.evaluate(() => document.documentElement.scrollWidth),
       390,
@@ -143,6 +161,7 @@ test(
     await expect(page.locator("#run-result")).toBeEmpty();
     await expect(page.locator("#comparison-result")).toBeHidden();
     await expect(page.locator("#governance-result")).toBeHidden();
+    await expect(page.locator("#dispute-result")).toBeHidden();
     page.once("dialog", (dialog) => dialog.accept());
     await page.getByRole("button", { name: "Restore test data" }).click();
     await expect(page.getByRole("alert")).toHaveText(
