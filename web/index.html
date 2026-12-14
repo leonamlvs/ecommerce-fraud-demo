@@ -61,6 +61,9 @@
               <option value="D05_ASSESSMENT" data-copy="scenario">
                 Idempotência da avaliação
               </option>
+              <option value="D08_POLICY_GOVERNANCE" data-copy="governance">
+                Governança de políticas
+              </option>
               <option value="D09_POLICY_COMPARISON" data-copy="comparison">
                 Comparação de políticas A/B
               </option>
@@ -83,6 +86,20 @@
               Executar cenário
             </button>
             <p id="run-result" role="status"></p>
+            <section
+              id="governance-result"
+              aria-labelledby="governance-audit"
+              hidden
+            >
+              <p id="governance-threshold"></p>
+              <p id="governance-self-approval"></p>
+              <p id="governance-before"></p>
+              <p id="governance-after"></p>
+              <h3 id="governance-audit" data-copy="governanceAudit">
+                Trilha de auditoria
+              </h3>
+              <ol id="governance-history"></ol>
+            </section>
             <table id="comparison-result" hidden>
               <caption id="comparison-caption"></caption>
               <thead>

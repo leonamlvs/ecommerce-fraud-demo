@@ -388,7 +388,7 @@ test(
 );
 
 test(
-  "the expanded scenario constraint preserves old D05 executions on upgrade",
+  "scenario upgrades preserve D05 and D09 executions",
   { timeout: 20_000 },
   async (t) => {
     const { db, pool, open } = await fixture(t);
@@ -397,7 +397,7 @@ test(
       body: { sessionId },
     } = await open({ subject });
     await pool.query(`
-      ALTER TABLE demo_run DROP CONSTRAINT demo_run_scenario_configuration;
+      ALTER TABLE demo_run DROP CONSTRAINT demo_run_scenario_input;
       ALTER TABLE demo_run DROP COLUMN decline_threshold;
       ALTER TABLE demo_run ADD CHECK (scenario_id = 'D05_ASSESSMENT');
     `);
@@ -423,6 +423,25 @@ test(
     assert.equal(prior.decline_threshold, null);
     assert.equal(prior.status, "PASSED");
     assert.deepEqual(prior.result, result);
+
+    await pool.query(`
+      ALTER TABLE demo_run DROP CONSTRAINT demo_run_scenario_input;
+      ALTER TABLE demo_run ADD CONSTRAINT demo_run_scenario_configuration CHECK (
+        (scenario_id = 'D05_ASSESSMENT' AND decline_threshold IS NULL) OR
+        (scenario_id = 'D09_POLICY_COMPARISON' AND decline_threshold IS NOT NULL
+           AND decline_threshold BETWEEN 31 AND 100)
+      );
+    `);
+    const comparison = randomUUID();
+    await pool.query(
+      `INSERT INTO demo_run (id,session_id,generation,client_key,scenario_id,decline_threshold,status,deadline_at)
+       VALUES ($1,$2,1,$3,'D09_POLICY_COMPARISON',95,'EXPIRED',statement_timestamp())`,
+      [comparison, sessionId, randomUUID()],
+    );
+    await migrate(pool);
+    await migrate(pool);
+    assert.equal((await db.readRun(session, comparison)).decline_threshold, 95);
+    assert.deepEqual((await db.readRun(session, id)).result, result);
   },
 );
 

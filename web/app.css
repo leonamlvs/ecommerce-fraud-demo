@@ -108,8 +108,12 @@ h3 {
 #error {
   color: #952920;
 }
-#observations {
+#observations,
+#governance-history {
   padding-inline-start: 1.5rem;
+  overflow-wrap: anywhere;
+}
+#governance-result code {
   overflow-wrap: anywhere;
 }
 #threshold-control {
