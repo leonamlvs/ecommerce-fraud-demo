@@ -388,7 +388,7 @@ test(
 );
 
 test(
-  "scenario upgrades preserve D05 and D09 executions",
+  "scenario upgrades preserve D05, D08 and D09 executions",
   { timeout: 20_000 },
   async (t) => {
     const { db, pool, open } = await fixture(t);
@@ -397,7 +397,7 @@ test(
       body: { sessionId },
     } = await open({ subject });
     await pool.query(`
-      ALTER TABLE demo_run DROP CONSTRAINT demo_run_scenario_input;
+      ALTER TABLE demo_run DROP CONSTRAINT demo_run_scenario_arguments;
       ALTER TABLE demo_run DROP COLUMN decline_threshold;
       ALTER TABLE demo_run ADD CHECK (scenario_id = 'D05_ASSESSMENT');
     `);
@@ -425,9 +425,9 @@ test(
     assert.deepEqual(prior.result, result);
 
     await pool.query(`
-      ALTER TABLE demo_run DROP CONSTRAINT demo_run_scenario_input;
-      ALTER TABLE demo_run ADD CONSTRAINT demo_run_scenario_configuration CHECK (
-        (scenario_id = 'D05_ASSESSMENT' AND decline_threshold IS NULL) OR
+      ALTER TABLE demo_run DROP CONSTRAINT demo_run_scenario_arguments;
+      ALTER TABLE demo_run ADD CONSTRAINT demo_run_scenario_input CHECK (
+        (scenario_id IN ('D05_ASSESSMENT','D08_POLICY_GOVERNANCE') AND decline_threshold IS NULL) OR
         (scenario_id = 'D09_POLICY_COMPARISON' AND decline_threshold IS NOT NULL
            AND decline_threshold BETWEEN 31 AND 100)
       );
@@ -438,9 +438,19 @@ test(
        VALUES ($1,$2,1,$3,'D09_POLICY_COMPARISON',95,'EXPIRED',statement_timestamp())`,
       [comparison, sessionId, randomUUID()],
     );
+    const governance = randomUUID();
+    await pool.query(
+      `INSERT INTO demo_run (id,session_id,generation,client_key,scenario_id,status,deadline_at)
+       VALUES ($1,$2,1,$3,'D08_POLICY_GOVERNANCE','EXPIRED',statement_timestamp())`,
+      [governance, sessionId, randomUUID()],
+    );
     await migrate(pool);
     await migrate(pool);
     assert.equal((await db.readRun(session, comparison)).decline_threshold, 95);
+    assert.equal(
+      (await db.readRun(session, governance)).scenario_id,
+      "D08_POLICY_GOVERNANCE",
+    );
     assert.deepEqual((await db.readRun(session, id)).result, result);
   },
 );

@@ -1,9 +1,11 @@
+import { setTimeout as pause } from "node:timers/promises";
 import { object, uuid } from "./protocol.js";
 import type { ProductClients } from "./products.js";
 
 export const assessmentRetry = "D05_ASSESSMENT";
 export const policyGovernance = "D08_POLICY_GOVERNANCE";
 export const policyComparison = "D09_POLICY_COMPARISON";
+export const disputeFeedback = "D11_DISPUTE_FEEDBACK";
 const submissions = 5;
 export const policyComparisonLimits = {
   size: 1000,
@@ -20,13 +22,16 @@ export const scenarios = [
   { id: assessmentRetry, submissions },
   { id: policyGovernance },
   { id: policyComparison, ...policyComparisonLimits },
+  { id: disputeFeedback },
 ] as const;
 
 export function parseRun(input: unknown) {
   if (!object(input)) return;
   const { scenarioId, declineThreshold } = input;
   if (
-    (scenarioId === assessmentRetry || scenarioId === policyGovernance) &&
+    (scenarioId === assessmentRetry ||
+      scenarioId === policyGovernance ||
+      scenarioId === disputeFeedback) &&
     Object.keys(input).length === 1
   )
     return { scenarioId, declineThreshold: null } as const;
@@ -365,7 +370,104 @@ export async function runPolicyGovernance(
   return { ...outcome, governance: receipt };
 }
 
+function readDispute(value: Record<string, unknown>) {
+  if (
+    value.state !== "COMPLETE" ||
+    typeof value.assessmentId !== "string" ||
+    !uuid.test(value.assessmentId) ||
+    !object(value.decision) ||
+    value.decision.value !== "APPROVE" ||
+    value.decision.version !== 1 ||
+    value.decision.unchanged !== true ||
+    !Array.isArray(value.snapshots) ||
+    value.snapshots.length !== 3
+  )
+    return;
+  const snapshots = [];
+  for (const [index, snapshot] of (value.snapshots as unknown[]).entries()) {
+    if (
+      !object(snapshot) ||
+      snapshot.disputes !== (index === 0 ? 0 : 1) ||
+      snapshot.matureAssessments !== 1 ||
+      snapshot.lostDisputes !== (index === 2 ? 1 : 0) ||
+      snapshot.labeled !== snapshot.lostDisputes ||
+      snapshot.falseNegatives !== snapshot.lostDisputes
+    )
+      return;
+    const {
+      disputes,
+      lostDisputes,
+      labeled,
+      matureAssessments,
+      falseNegatives,
+    } = snapshot;
+    snapshots.push({
+      disputes,
+      lostDisputes,
+      labeled,
+      matureAssessments,
+      falseNegatives,
+    });
+  }
+  return {
+    decision: { value: value.decision.value, version: value.decision.version },
+    snapshots,
+  };
+}
+
+export async function runDisputeFeedback(
+  clients: ProductClients,
+  scope: RunScope,
+  canContinue: () => Promise<boolean>,
+) {
+  const deadline = performance.now() + 8000;
+  const timeline = [];
+  let feedback: ReturnType<typeof readDispute>;
+  while (performance.now() < deadline && (await canContinue())) {
+    const start = performance.now();
+    let httpStatus: number | null = null;
+    let pending = false;
+    try {
+      const response = await clients.forward(
+        "fraudEngine",
+        scope.sessionId,
+        scope.generation,
+        "dispute-feedback",
+        "POST",
+        { runId: scope.runId },
+      );
+      httpStatus = response.status;
+      if (httpStatus === 200) {
+        const value: unknown = await response.json();
+        if (
+          object(value) &&
+          value.sessionId === scope.sessionId &&
+          value.generation === scope.generation
+        ) {
+          pending = value.state === "PENDING";
+          if (!pending) feedback = readDispute(value);
+        }
+      } else await response.body?.cancel();
+    } catch {
+      // Transport failures are reported without product internals.
+    }
+    timeline.push({
+      httpStatus,
+      observedAt: new Date().toISOString(),
+      durationMs: Math.round(performance.now() - start),
+    });
+    if (!pending) break;
+    await pause(250);
+  }
+  return {
+    passed: feedback !== undefined,
+    feedback: feedback ?? null,
+    timeline,
+  };
+}
+
 export type RunResult =
   | Omit<Awaited<ReturnType<typeof runAssessmentRetry>>, "passed">
   | Omit<Awaited<ReturnType<typeof runPolicyGovernance>>, "passed">
+  | Omit<Awaited<ReturnType<typeof runDisputeFeedback>>, "passed">
   | Omit<Awaited<ReturnType<typeof runPolicyComparison>>, "passed">;
