@@ -4,6 +4,7 @@ import {
   assessmentRetry,
   policyComparison,
   policyComparisonLimits,
+  policyGovernance,
   type RunInput,
   type RunResult,
 } from "./playground.js";
@@ -98,10 +99,11 @@ export async function migrate(pool: Pool) {
       ALTER TABLE demo_run ADD COLUMN IF NOT EXISTS decline_threshold smallint;
       DO $$ BEGIN
         IF NOT EXISTS (SELECT FROM pg_constraint
-          WHERE conrelid = 'demo_run'::regclass AND conname = 'demo_run_scenario_configuration') THEN
+          WHERE conrelid = 'demo_run'::regclass AND conname = 'demo_run_scenario_input') THEN
           ALTER TABLE demo_run DROP CONSTRAINT IF EXISTS demo_run_scenario_id_check;
-          ALTER TABLE demo_run ADD CONSTRAINT demo_run_scenario_configuration CHECK (
-            (scenario_id = '${assessmentRetry}' AND decline_threshold IS NULL) OR
+          ALTER TABLE demo_run DROP CONSTRAINT IF EXISTS demo_run_scenario_configuration;
+          ALTER TABLE demo_run ADD CONSTRAINT demo_run_scenario_input CHECK (
+            (scenario_id IN ('${assessmentRetry}', '${policyGovernance}') AND decline_threshold IS NULL) OR
             (scenario_id = '${policyComparison}' AND decline_threshold IS NOT NULL
               AND decline_threshold BETWEEN ${policyComparisonLimits.minimumDecline} AND ${policyComparisonLimits.maximumDecline})
           );

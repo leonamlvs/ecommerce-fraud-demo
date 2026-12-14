@@ -111,6 +111,29 @@ test(
       await page.evaluate(() => document.documentElement.scrollWidth),
       390,
     );
+    await page
+      .getByRole("combobox", { name: "Scenario" })
+      .selectOption("D08_POLICY_GOVERNANCE");
+    await page.getByRole("button", { name: "Run scenario" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Audit trail" }),
+    ).toBeVisible();
+    await expect(page.locator("#run-result")).toHaveText("Scenario passed");
+    await expect(page.getByText("Self-approval blocked (403)")).toBeVisible();
+    await expect(page.locator("#governance-history li")).toHaveCount(5);
+    await expect(page.locator("#governance-history li").last()).toContainText(
+      "Publisher · Published the revision",
+    );
+    await expect(page.locator("#governance-before")).toContainText(
+      "synthetic-policy-v2",
+    );
+    await expect(page.locator("#governance-after")).toContainText(
+      /policy-[a-f0-9-]{36}/,
+    );
+    assert.equal(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+      390,
+    );
     page.once("dialog", (dialog) => dialog.accept());
     await page.getByRole("button", { name: "Restore test data" }).click();
     await expect(
@@ -119,6 +142,7 @@ test(
     await expect(page.locator("#cart")).toHaveText("Your cart is empty.");
     await expect(page.locator("#run-result")).toBeEmpty();
     await expect(page.locator("#comparison-result")).toBeHidden();
+    await expect(page.locator("#governance-result")).toBeHidden();
     page.once("dialog", (dialog) => dialog.accept());
     await page.getByRole("button", { name: "Restore test data" }).click();
     await expect(page.getByRole("alert")).toHaveText(

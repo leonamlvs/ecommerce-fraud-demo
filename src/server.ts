@@ -11,8 +11,10 @@ import { object, Problem, uuid, type Product } from "./protocol.js";
 import {
   parseRun,
   policyComparison,
+  policyGovernance,
   runAssessmentRetry,
   runPolicyComparison,
+  runPolicyGovernance,
   scenarios,
 } from "./playground.js";
 
@@ -179,16 +181,19 @@ export function createDemoServer(
                   scope,
                   input.declineThreshold,
                 )
-              : await runAssessmentRetry(clients, scope, async () => {
-                  const current = await db.read(subject, sessionId);
-                  return (
-                    !current.expired &&
-                    current.state === "READY" &&
-                    current.membership_version === session.membership_version &&
-                    current.generation === session.generation &&
-                    (await db.readRun(session, run.id)).status === "RUNNING"
-                  );
-                });
+              : input.scenarioId === policyGovernance
+                ? await runPolicyGovernance(clients, scope)
+                : await runAssessmentRetry(clients, scope, async () => {
+                    const current = await db.read(subject, sessionId);
+                    return (
+                      !current.expired &&
+                      current.state === "READY" &&
+                      current.membership_version ===
+                        session.membership_version &&
+                      current.generation === session.generation &&
+                      (await db.readRun(session, run.id)).status === "RUNNING"
+                    );
+                  });
           const { passed, ...result } = outcome;
           const finished = await db.finishRun(session, run.id, passed, result);
           res.setHeader(expiresHeader, started.deadline.toISOString());

@@ -379,6 +379,7 @@ test(
     const otherCart = await changeCart(b, second, grantB, 2);
 
     const scenario = "D05_ASSESSMENT";
+    const governance = { scenarioId: "D08_POLICY_GOVERNANCE" };
     const comparisonScenario = "D09_POLICY_COMPARISON";
     const startRun = (
       user,
@@ -394,6 +395,7 @@ test(
       {
         scenarios: [
           { id: scenario, submissions: 5 },
+          { id: governance.scenarioId },
           {
             id: comparisonScenario,
             size: 1000,
@@ -568,6 +570,51 @@ test(
     );
     assert.deepEqual(await operationalFacts(), beforeComparison);
     await call(b, second + "/runs/" + baseline.runId, 404, { grant: grantB });
+    await startRun(a, first, grantA, 400, {
+      ...governance,
+      actor: "publisher",
+    });
+    const directGovernance =
+      internal + createdA.sessionId + "/generations/1/policy-governance";
+    await request(env.FE_ORIGIN, undefined, directGovernance, 401, {
+      method: "POST",
+      data: {},
+    });
+    await request(env.FE_ORIGIN, feService, directGovernance, 400, {
+      method: "POST",
+      data: { declineThreshold: 85 },
+    });
+    const governanceKey = randomUUID();
+    const governed = await startRun(
+      a,
+      first,
+      grantA,
+      201,
+      governance,
+      governanceKey,
+    );
+    assert.equal(governed.status, "PASSED", JSON.stringify(governed.result));
+    const report = governed.result.governance;
+    assert.deepEqual(report.threshold, { before: 70, after: 85 });
+    assert.equal(report.selfApprovalStatus, 403);
+    assert.equal(report.pinned.before, "synthetic-policy-v2");
+    assert.match(report.pinned.after, /^policy-/);
+    assert.deepEqual(
+      report.history.map(({ action, actor }) => [action, actor]),
+      [
+        ["CREATED", "author"],
+        ["EDITED", "author"],
+        ["SUBMITTED", "author"],
+        ["APPROVED", "approver"],
+        ["PUBLISHED", "publisher"],
+      ],
+    );
+    assert.deepEqual(await operationalFacts(), beforeComparison);
+    assert.deepEqual(
+      await startRun(a, first, grantA, 200, governance, governanceKey),
+      governed,
+    );
+    await call(b, second + "/runs/" + governed.runId, 404, { grant: grantB });
     for (let count = 0; count < 20; count++) {
       await demoDb.query(
         `INSERT INTO demo_run (id,session_id,generation,client_key,scenario_id,status,deadline_at)
@@ -723,6 +770,11 @@ test(
     await readDecision(a, first, fresh, old.assessmentId, 404);
     await call(a, first + "/runs/" + run.runId, 404, { grant: fresh });
     await call(a, first + "/runs/" + baseline.runId, 404, { grant: fresh });
+    await call(a, first + "/runs/" + governed.runId, 404, { grant: fresh });
+    await request(env.FE_ORIGIN, feService, directGovernance, 409, {
+      method: "POST",
+      data: {},
+    });
     await request(env.FE_ORIGIN, feService, directComparison, 409, {
       method: "POST",
       data: { declineThreshold: 70 },
@@ -780,6 +832,7 @@ test(
     await call(a, first + "/cart", 200, { grant: viewer });
     await changeCart(a, first, viewer, 5, 403);
     await startRun(a, first, viewer, 403, compare);
+    await startRun(a, first, viewer, 403, governance);
     await call(a, first + "/reset", 403, {
       method: "POST",
       data: { resetId: randomUUID(), expectedGeneration: 2 },
