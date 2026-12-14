@@ -67,6 +67,9 @@
               <option value="D09_POLICY_COMPARISON" data-copy="comparison">
                 Comparação de políticas A/B
               </option>
+              <option value="D11_DISPUTE_FEEDBACK" data-copy="disputeFeedback">
+                Feedback de disputa
+              </option>
             </select>
             <p id="scenario-help"></p>
             <div id="threshold-control" hidden>
@@ -99,6 +102,27 @@
                 Trilha de auditoria
               </h3>
               <ol id="governance-history"></ol>
+            </section>
+            <section
+              id="dispute-result"
+              aria-labelledby="dispute-caption"
+              hidden
+            >
+              <p id="dispute-decision"></p>
+              <table id="dispute-metrics">
+                <caption id="dispute-caption" data-copy="disputeMetrics">
+                  Feedback por etapa
+                </caption>
+                <thead>
+                  <tr>
+                    <th scope="col" data-copy="measure">Métrica</th>
+                    <th scope="col" data-copy="disputeBaseline">Antes</th>
+                    <th scope="col" data-copy="disputeOpened">Aberta</th>
+                    <th scope="col" data-copy="disputeConfirmed">Confirmada</th>
+                  </tr>
+                </thead>
+                <tbody id="dispute-rows"></tbody>
+              </table>
             </section>
             <table id="comparison-result" hidden>
               <caption id="comparison-caption"></caption>

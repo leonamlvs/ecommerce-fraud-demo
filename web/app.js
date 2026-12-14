@@ -33,6 +33,18 @@ const messages = {
     SUBMITTED: "Enviou para revisão",
     APPROVED: "Aprovou a proposta",
     PUBLISHED: "Publicou a revisão",
+    disputeFeedback: "Feedback de disputa",
+    disputeHelp:
+      "Acompanhe uma disputa sintética de uma avaliação aprovada e veja quando ela passa a contar como fraude confirmada.",
+    disputeMetrics: "Feedback por etapa",
+    disputeBaseline: "Antes",
+    disputeOpened: "Aberta",
+    disputeConfirmed: "Confirmada",
+    disputeDecision: "Aprovação original preservada",
+    disputes: "Disputas",
+    lostDisputes: "Disputas perdidas",
+    labeled: "Avaliações com desfecho confirmado",
+    falseNegatives: "Falsos negativos",
     comparison: "Comparação de políticas A/B",
     comparisonHelp:
       "Compare duas políticas sintéticas na mesma amostra. Ajuste o limiar de recusa de B.",
@@ -125,6 +137,18 @@ const messages = {
     SUBMITTED: "Submitted for review",
     APPROVED: "Approved the proposal",
     PUBLISHED: "Published the revision",
+    disputeFeedback: "Dispute feedback",
+    disputeHelp:
+      "Follow a synthetic dispute for an approved assessment and see when it counts as confirmed fraud.",
+    disputeMetrics: "Feedback by stage",
+    disputeBaseline: "Before",
+    disputeOpened: "Opened",
+    disputeConfirmed: "Confirmed",
+    disputeDecision: "Original approval preserved",
+    disputes: "Disputes",
+    lostDisputes: "Disputes lost",
+    labeled: "Assessments with a confirmed outcome",
+    falseNegatives: "False negatives",
     comparison: "A/B policy comparison",
     comparisonHelp:
       "Compare two synthetic policies on the same sample. Adjust policy B’s decline threshold.",
@@ -189,6 +213,7 @@ const scenario = $("#scenario");
 const declineThreshold = $("#decline-threshold");
 const comparisonScenario = "D09_POLICY_COMPARISON";
 const governanceScenario = "D08_POLICY_GOVERNANCE";
+const disputeScenario = "D11_DISPUTE_FEEDBACK";
 language.value = localStorage.getItem("demo-language") === "en" ? "en" : "pt";
 const t = () => messages[language.value];
 let loggedIn = false;
@@ -270,6 +295,34 @@ function renderGovernance(governance) {
         "li",
         `${t()[actor]} · ${t()[action]} · ${time.format(new Date(at))}`,
       ),
+    ),
+  );
+}
+
+function renderDispute(feedback) {
+  $("#dispute-result").hidden = !feedback;
+  if (!feedback) return;
+  $("#dispute-decision").textContent =
+    `${t().disputeDecision} (v${feedback.decision.version})`;
+  $("#dispute-rows").replaceChildren(
+    ...["disputes", "lostDisputes", "labeled", "falseNegatives"].map(
+      (metric) => {
+        const row = text("tr", "");
+        const heading = text("th", t()[metric]);
+        heading.scope = "row";
+        row.append(
+          heading,
+          ...feedback.snapshots.map((stage) =>
+            text(
+              "td",
+              metric === "labeled"
+                ? `${stage.labeled}/${stage.matureAssessments}`
+                : stage[metric],
+            ),
+          ),
+        );
+        return row;
+      },
     ),
   );
 }
@@ -384,7 +437,9 @@ function render() {
     ? t().comparisonHelp
     : scenario.value === governanceScenario
       ? t().governanceHelp
-      : t().scenarioHelp;
+      : scenario.value === disputeScenario
+        ? t().disputeHelp
+        : t().scenarioHelp;
   $("#reset").disabled = busy || !canWrite;
   if (session?.state !== "READY") return;
 
@@ -457,6 +512,7 @@ function render() {
     : outcome;
   renderComparison(lastRun?.result?.comparison);
   renderGovernance(lastRun?.result?.governance);
+  renderDispute(lastRun?.result?.feedback);
   $("#observations").replaceChildren(
     ...(lastRun?.result?.timeline ?? []).map((event) =>
       text(
