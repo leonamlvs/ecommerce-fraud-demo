@@ -17,6 +17,22 @@ const messages = {
     scenario: "Idempotência da avaliação",
     scenarioHelp:
       "O cenário envia cinco solicitações iguais e repete a chave com um conteúdo diferente.",
+    governance: "Governança de políticas",
+    governanceHelp:
+      "Veja três papéis sintéticos alterar e publicar uma política em um ambiente isolado.",
+    governanceAudit: "Trilha de auditoria",
+    governanceThreshold: "Limiar de recusa",
+    governanceSelfApproval: "Autoaprovação bloqueada",
+    governanceBefore: "Versão mantida pela avaliação pendente",
+    governanceAfter: "Versão usada pela nova avaliação",
+    author: "Autor",
+    approver: "Aprovador",
+    publisher: "Publicador",
+    CREATED: "Criou a proposta",
+    EDITED: "Alterou o limiar",
+    SUBMITTED: "Enviou para revisão",
+    APPROVED: "Aprovou a proposta",
+    PUBLISHED: "Publicou a revisão",
     comparison: "Comparação de políticas A/B",
     comparisonHelp:
       "Compare duas políticas sintéticas na mesma amostra. Ajuste o limiar de recusa de B.",
@@ -93,6 +109,22 @@ const messages = {
     scenario: "Assessment idempotency",
     scenarioHelp:
       "The scenario submits five identical requests and reuses the key with a different payload.",
+    governance: "Policy governance",
+    governanceHelp:
+      "See three synthetic roles change and publish a policy in an isolated environment.",
+    governanceAudit: "Audit trail",
+    governanceThreshold: "Decline threshold",
+    governanceSelfApproval: "Self-approval blocked",
+    governanceBefore: "Version kept by the pending assessment",
+    governanceAfter: "Version used by the new assessment",
+    author: "Author",
+    approver: "Approver",
+    publisher: "Publisher",
+    CREATED: "Created the proposal",
+    EDITED: "Changed the threshold",
+    SUBMITTED: "Submitted for review",
+    APPROVED: "Approved the proposal",
+    PUBLISHED: "Published the revision",
     comparison: "A/B policy comparison",
     comparisonHelp:
       "Compare two synthetic policies on the same sample. Adjust policy B’s decline threshold.",
@@ -156,6 +188,7 @@ const language = $("#language");
 const scenario = $("#scenario");
 const declineThreshold = $("#decline-threshold");
 const comparisonScenario = "D09_POLICY_COMPARISON";
+const governanceScenario = "D08_POLICY_GOVERNANCE";
 language.value = localStorage.getItem("demo-language") === "en" ? "en" : "pt";
 const t = () => messages[language.value];
 let loggedIn = false;
@@ -210,6 +243,35 @@ function text(tag, value) {
   const element = document.createElement(tag);
   element.textContent = value;
   return element;
+}
+
+function renderGovernance(governance) {
+  $("#governance-result").hidden = !governance;
+  if (!governance) return;
+  const { threshold, selfApprovalStatus, pinned, history } = governance;
+  $("#governance-threshold").textContent =
+    `${t().governanceThreshold} · ${threshold.before} → ${threshold.after}`;
+  $("#governance-self-approval").textContent =
+    `${t().governanceSelfApproval} (${selfApprovalStatus})`;
+  $("#governance-before").replaceChildren(
+    `${t().governanceBefore} · `,
+    text("code", pinned.before),
+  );
+  $("#governance-after").replaceChildren(
+    `${t().governanceAfter} · `,
+    text("code", pinned.after),
+  );
+  const time = new Intl.DateTimeFormat(document.documentElement.lang, {
+    timeStyle: "medium",
+  });
+  $("#governance-history").replaceChildren(
+    ...history.map(({ actor, action, at }) =>
+      text(
+        "li",
+        `${t()[actor]} · ${t()[action]} · ${time.format(new Date(at))}`,
+      ),
+    ),
+  );
 }
 
 function renderComparison(comparison) {
@@ -320,7 +382,9 @@ function render() {
   $("#threshold-control").hidden = !comparing;
   $("#scenario-help").textContent = comparing
     ? t().comparisonHelp
-    : t().scenarioHelp;
+    : scenario.value === governanceScenario
+      ? t().governanceHelp
+      : t().scenarioHelp;
   $("#reset").disabled = busy || !canWrite;
   if (session?.state !== "READY") return;
 
@@ -392,6 +456,7 @@ function render() {
       metrics.distinctAssessments
     : outcome;
   renderComparison(lastRun?.result?.comparison);
+  renderGovernance(lastRun?.result?.governance);
   $("#observations").replaceChildren(
     ...(lastRun?.result?.timeline ?? []).map((event) =>
       text(
