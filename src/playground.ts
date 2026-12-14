@@ -2,6 +2,7 @@ import { object, uuid } from "./protocol.js";
 import type { ProductClients } from "./products.js";
 
 export const assessmentRetry = "D05_ASSESSMENT";
+export const policyGovernance = "D08_POLICY_GOVERNANCE";
 export const policyComparison = "D09_POLICY_COMPARISON";
 const submissions = 5;
 export const policyComparisonLimits = {
@@ -17,13 +18,17 @@ const {
 } = policyComparisonLimits;
 export const scenarios = [
   { id: assessmentRetry, submissions },
+  { id: policyGovernance },
   { id: policyComparison, ...policyComparisonLimits },
 ] as const;
 
 export function parseRun(input: unknown) {
   if (!object(input)) return;
   const { scenarioId, declineThreshold } = input;
-  if (scenarioId === assessmentRetry && Object.keys(input).length === 1)
+  if (
+    (scenarioId === assessmentRetry || scenarioId === policyGovernance) &&
+    Object.keys(input).length === 1
+  )
     return { scenarioId, declineThreshold: null } as const;
   if (
     scenarioId === policyComparison &&
@@ -237,37 +242,34 @@ function readComparison(
   return { seed: value.dataset.seed, size: value.dataset.size, a, b };
 }
 
-export async function runPolicyComparison(
+async function observePolicyRun<Receipt>(
   clients: ProductClients,
   scope: RunScope,
-  declineThreshold: number,
+  command: "policy-comparison" | "policy-governance",
+  input: object,
+  read: (value: unknown) => Receipt | undefined,
 ) {
   const start = performance.now();
   let httpStatus: number | null = null;
-  let comparison: ReturnType<typeof readComparison>;
+  let receipt: Receipt | undefined;
   try {
     const response = await clients.forward(
       "fraudEngine",
       scope.sessionId,
       scope.generation,
-      "policy-comparison",
+      command,
       "POST",
-      { declineThreshold },
+      input,
     );
     httpStatus = response.status;
-    if (httpStatus === 200)
-      comparison = readComparison(
-        await response.json(),
-        scope,
-        declineThreshold,
-      );
+    if (httpStatus === 200) receipt = read(await response.json());
     else await response.body?.cancel();
   } catch {
     // A transport failure is recorded without exposing internal response details.
   }
   return {
-    passed: comparison !== undefined,
-    comparison: comparison ?? null,
+    passed: receipt !== undefined,
+    receipt: receipt ?? null,
     timeline: [
       {
         httpStatus,
@@ -278,6 +280,92 @@ export async function runPolicyComparison(
   };
 }
 
+export async function runPolicyComparison(
+  clients: ProductClients,
+  scope: RunScope,
+  declineThreshold: number,
+) {
+  const { receipt, ...outcome } = await observePolicyRun(
+    clients,
+    scope,
+    "policy-comparison",
+    { declineThreshold },
+    (value) => readComparison(value, scope, declineThreshold),
+  );
+  return { ...outcome, comparison: receipt };
+}
+
+const governanceAudit = [
+  ["CREATED", "author"],
+  ["EDITED", "author"],
+  ["SUBMITTED", "author"],
+  ["APPROVED", "approver"],
+  ["PUBLISHED", "publisher"],
+] as const;
+
+function readGovernance(value: unknown, scope: RunScope) {
+  if (
+    !object(value) ||
+    value.sessionId !== scope.sessionId ||
+    value.generation !== scope.generation ||
+    value.selfApprovalStatus !== 403 ||
+    !Array.isArray(value.diff) ||
+    value.diff.length !== 1 ||
+    !object(value.pinned) ||
+    value.pinned.pending !== "RECEIVED" ||
+    value.pinned.before !== "synthetic-policy-v2" ||
+    typeof value.publishedVersion !== "string" ||
+    !value.publishedVersion.startsWith("policy-") ||
+    !uuid.test(value.publishedVersion.slice(7)) ||
+    value.pinned.after !== value.publishedVersion ||
+    !Array.isArray(value.history) ||
+    value.history.length !== governanceAudit.length
+  )
+    return;
+  const [difference] = value.diff as unknown[];
+  if (
+    !object(difference) ||
+    difference.path !== "/thresholds/decline" ||
+    difference.before !== 70 ||
+    difference.after !== 85
+  )
+    return;
+  const history = [];
+  for (const [index, [action, actor]] of governanceAudit.entries()) {
+    const entry: unknown = value.history[index];
+    if (
+      !object(entry) ||
+      entry.action !== action ||
+      entry.actor !== actor ||
+      typeof entry.at !== "string" ||
+      !Number.isFinite(Date.parse(entry.at))
+    )
+      return;
+    history.push({ action, actor, at: entry.at });
+  }
+  return {
+    threshold: { before: difference.before, after: difference.after },
+    selfApprovalStatus: value.selfApprovalStatus,
+    pinned: { before: value.pinned.before, after: value.pinned.after },
+    history,
+  };
+}
+
+export async function runPolicyGovernance(
+  clients: ProductClients,
+  scope: RunScope,
+) {
+  const { receipt, ...outcome } = await observePolicyRun(
+    clients,
+    scope,
+    "policy-governance",
+    {},
+    (value) => readGovernance(value, scope),
+  );
+  return { ...outcome, governance: receipt };
+}
+
 export type RunResult =
   | Omit<Awaited<ReturnType<typeof runAssessmentRetry>>, "passed">
+  | Omit<Awaited<ReturnType<typeof runPolicyGovernance>>, "passed">
   | Omit<Awaited<ReturnType<typeof runPolicyComparison>>, "passed">;
