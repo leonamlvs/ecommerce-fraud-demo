@@ -5,11 +5,27 @@ on:
     paths:
       - ".github/workflows/release-candidate.yml"
       - "scripts/check-release.sh"
+      - "scripts/check-coordinated-demo.sh"
+      - "compose.yaml"
+      - "package*.json"
+      - ".nvmrc"
+      - "tsconfig.json"
+      - "src/**"
+      - "web/**"
+      - "test/**"
   push:
     branches: [feature/m6.1-coordinated-demo-reset]
     paths:
       - ".github/workflows/release-candidate.yml"
       - "scripts/check-release.sh"
+      - "scripts/check-coordinated-demo.sh"
+      - "compose.yaml"
+      - "package*.json"
+      - ".nvmrc"
+      - "tsconfig.json"
+      - "src/**"
+      - "web/**"
+      - "test/**"
 
 permissions:
   contents: read
@@ -41,8 +57,10 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: |
+            package-lock.json
             products/ecommerce/package-lock.json
             products/fraud-engine/package-lock.json
+      - run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
       - working-directory: products/ecommerce
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
@@ -62,7 +80,7 @@ jobs:
           printf '%s  %s\n' c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 trivy.tar.gz | sha256sum -c -
           tar -xzf trivy.tar.gz trivy
           echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
-      - name: Build and verify the digest-pinned browser journey
+      - name: Verify the storefront and coordinated Playground by digest
         run: bash scripts/check-release.sh products/ecommerce products/fraud-engine "$RUNNER_TEMP/release-evidence"
       - name: Retain manifest, scans and smoke evidence
         if: always()

@@ -59,6 +59,7 @@ for ref in "$RELEASE_ECOMMERCE_IMAGE" "$RELEASE_FRAUD_IMAGE"; do
   trivy image --quiet --scanners vuln,secret --format json --output "$output/$product.vulnerabilities.json" "$ref"
 done
 bash "$ec/scripts/check-risk-integration.sh" "$fe" | tee "$output/journey.log"
+bash "$demo/scripts/check-coordinated-demo.sh" "$ec" "$fe" 2>&1 | tee "$output/coordinated.log"
 node - "$output" <<'NODE'
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
